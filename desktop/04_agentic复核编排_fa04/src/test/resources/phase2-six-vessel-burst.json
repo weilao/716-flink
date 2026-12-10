@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "objects": 6,
+  "rounds": [
+    {
+      "priority": [
+        1,
+        4,
+        2
+      ],
+      "textMilliseconds": [
+        85,
+        65
+      ],
+      "visualMilliseconds": [
+        55,
+        45
+      ]
+    },
+    {
+      "priority": [
+        3,
+        5,
+        6
+      ],
+      "textMilliseconds": [
+        55,
+        70
+      ],
+      "visualMilliseconds": [
+        35,
+        40
+      ]
+    }
+  ],
+  "routineEvents": 6,
+  "duplicatesPerRound": 3,
+  "pass": {
+    "distinctCoverageMin": 0.66,
+    "adviceYieldMin": 0.66,
+    "degradeMax": 0.34,
+    "inFlightMax": 1,
+    "waitingMax": 1,
+    "vlmBudgetUs": 3000000,
+    "textBudgetUs": 6000000
+  }
+}

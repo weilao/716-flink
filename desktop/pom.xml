@@ -1,0 +1,8 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion><groupId>cn.ship716</groupId><artifactId>navigation-v6</artifactId><version>1.0-SNAPSHOT</version><packaging>pom</packaging>
+  <modules><module>00_common_contracts</module><module>01_数据源回放_replay</module><module>02_多模态接入与融合跟踪_rk3568</module><module>04_agentic复核编排_fa04</module><module>05_结果输出与集群部署</module></modules>
+  <properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><flink.version>2.3.0</flink.version><fa.version>0.4.0</fa.version></properties>
+  <build><pluginManagement><plugins>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+  </plugins></pluginManagement></build>
+</project>
