@@ -10,7 +10,16 @@ import java.util.Set;
 public record ReviewInput(String reviewId, String attemptId, AnomalyEvent anomaly, long expiresAtUs,
                           Map<String, Long> candidateVersions, List<EvidenceRingBuffer.Evidence> history,
                           List<RawRadarSample> rawRadar, Map<String, Long> expectedEntityVersions,
-                          cn.ship716.nav.contract.TrackState submissionBinding, EvidenceBundle evidenceBundle) implements Serializable {
+                          cn.ship716.nav.contract.TrackState submissionBinding, EvidenceBundle evidenceBundle,
+                          Long previousLocalMissUs) implements Serializable {
+    // Older requests and all non-live reviews have no prior failed observation.
+    public ReviewInput(String reviewId, String attemptId, AnomalyEvent anomaly, long expiresAtUs,
+                       Map<String, Long> candidateVersions, List<EvidenceRingBuffer.Evidence> history,
+                       List<RawRadarSample> rawRadar, Map<String, Long> expectedEntityVersions,
+                       cn.ship716.nav.contract.TrackState submissionBinding, EvidenceBundle evidenceBundle) {
+        this(reviewId, attemptId, anomaly, expiresAtUs, candidateVersions, history, rawRadar,
+                expectedEntityVersions, submissionBinding, evidenceBundle, null);
+    }
     public ReviewInput(String reviewId, String attemptId, AnomalyEvent anomaly, long expiresAtUs,
                        Map<String, Long> candidateVersions, List<EvidenceRingBuffer.Evidence> history,
                        List<RawRadarSample> rawRadar, Map<String, Long> expectedEntityVersions,

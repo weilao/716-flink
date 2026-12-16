@@ -106,17 +106,23 @@ public final class DesktopLaneHooks {
                 clips,timeouts,offsets,ClusterNavigationJob.ReplayLane.IMAGE),timestamps(bounded,true,shed || adaptive),
                 "Desktop ordered camera source", type).uid("fs-camera-source-v1").slotSharingGroup(split?"coordinator":"detector");
         var radar = env.fromSource(new ClusterNavigationJob.ReplaySource(bootstrap,scenario,run,token,bounded,
-                clips,timeouts,offsets,ClusterNavigationJob.ReplayLane.RADAR,split?c.path("liveDropLagMs").asLong(1800):0),timestamps(bounded,false,false),
+                clips,timeouts,offsets,ClusterNavigationJob.ReplayLane.RADAR,adaptive?new LiveBridge(c).maxLagMs:0),timestamps(bounded,false,false),
                 "Desktop radar source", type).uid("fs-radar-source-v1").slotSharingGroup(split?"coordinator":"detector");
         var scans = AsyncDataStream.orderedWait(radar,new ClusterNavigationJob.RadarPreparation(fusion),
                 60,TimeUnit.SECONDS,12).returns(type).uid("fs-radar-prep-v1").name("Prepare independent radar scans");
         org.apache.flink.streaming.api.datastream.DataStream<Tuple3<String,String,String>> fusionInput;
         if (split) {
+            // Sequence and sample once, before distributing *only* real inferences.
+            // Skipped frames, announcements and boundaries stay on the coordinator.
             var gate=images.keyBy(row -> Tuple2.of(row.f0,row.f1),Types.TUPLE(Types.STRING,Types.STRING))
-                    .process(new CoordinatorSampling(c)).returns(type).uid("fs-live-coordinator-gate").name("Live sampling and pairing");
-            var yolo=gate.map(detector).returns(type).uid("fs-live-arm-detector").name("In-process camera YOLO11n")
+                    .process(new CoordinatorSampling(c)).returns(Types.TUPLE(type,Types.PRIMITIVE_ARRAY(Types.BYTE)))
+                    .uid("fs-live-coordinator-gate").name("Live sampling and pairing")
+                    .setParallelism(1);
+            var yolo=(parallelism>1 ? gate.rebalance() : gate).map(new LiveCameraTransfer(c,detector)).returns(type)
+                    .uid("fs-live-arm-detector").name("In-process camera YOLO11n")
                     .setParallelism(parallelism).slotSharingGroup("detector");
-            var feedback=yolo.map(new CoordinatorSampling.Feedback()).returns(type).uid("fs-live-sampling-feedback").name("Observe detector service cost");
+            var feedback=yolo.map(new CoordinatorSampling.Feedback()).returns(type).uid("fs-live-sampling-feedback")
+                    .name("Observe detector service cost").setParallelism(1);
             fusionInput=feedback.union(scans,gate.getSideOutput(CoordinatorSampling.DIRECT));
         } else if (adaptive) {
             var sampled=images.keyBy(row -> Tuple2.of(row.f0,row.f1), Types.TUPLE(Types.STRING,Types.STRING))
@@ -131,7 +137,7 @@ public final class DesktopLaneHooks {
                 ? route.keyBy(row->row.f0+"|"+row.f1,Types.STRING).process(new LiveFramePair()).returns(type)
                        .name("Pair adjacent live camera frames").uid("fs-live-camera-pair-v1").slotSharingGroup("detector") : route;
         var admitted = shed ? AsyncDataStream.orderedWait(mediaInputs.rebalance(),
-                new LiveCameraAdmission(detector,c,maxLag),120,TimeUnit.SECONDS,128).returns(type)
+                new LiveCameraAdmission(detector,maxLag),120,TimeUnit.SECONDS,128).returns(type)
                 : mediaInputs.rebalance().map(detector).returns(type);
         var detected = admitted.name("In-process camera YOLO11n")
                 .uid("fs-desktop-yolo-v1").setParallelism(parallelism).slotSharingGroup("detector");
@@ -140,18 +146,26 @@ public final class DesktopLaneHooks {
         Long floor = c.has("runJournalStartOffset") ? c.required("runJournalStartOffset").longValue() : null;
         var bridge = new ClusterNavigationJob.ClusterBridge(bootstrap,scenario,run,token,c.path("reviewEnabled").asBoolean(true),
                 fusion.slowQueueCapacity+fusion.slowConcurrency,floor);
+        boolean liveAuthority=!bounded && "live".equals(c.path("mediaMode").asText());
+        var authority=new FastLaneFusionFunction(fusion,null,false,bridge,true,true,bounded);
+        if (split && parallelism>1) authority.useParallelDetections();
+        if (liveAuthority) authority.useJournal(new KafkaCommitOutbox.Settings(bootstrap,scenario,run,floor,
+                c.path("entityTopic").asText(null)));
         var fused=fusionInput
                 .keyBy(row -> Tuple2.of(row.f0,row.f1),Types.<Tuple2<String,String>>TUPLE(Types.STRING,Types.STRING))
-                .process(new FastLaneFusionFunction(fusion,null,false,bridge,true,true,bounded),
+                .process(authority,
                         Types.<Tuple2<String,String>>TUPLE(Types.STRING,Types.STRING))
                 .uid("fs-desktop-fusion-v1").setMaxParallelism(128).name("Desktop fast lane and revision authority")
                 .slotSharingGroup("detector");
+        // The run has one transactional writer. Parallel owners would fence one another.
+        if (liveAuthority) fused.setParallelism(1);
         var journal=fused.process(new ClusterNavigationJob.ResultRouter())
                 .name("Route desktop alerts and journals").uid("fs-desktop-results-v1").slotSharingGroup("detector");
         journal.getSideOutput(ClusterNavigationJob.ResultRouter.ALERTS)
                 .sinkTo(new ClusterNavigationJob.OutputSink(bootstrap,scenario,run,null,ClusterNavigationJob.OutputLane.ALERT,null,null))
                 .name("Desktop real-time collision alerts").uid("fs-desktop-alert-sink-v1").slotSharingGroup("detector").disableChaining();
-        journal.sinkTo(new ClusterNavigationJob.OutputSink(bootstrap,scenario,run,null,ClusterNavigationJob.OutputLane.JOURNAL,
+        journal.sinkTo(new ClusterNavigationJob.OutputSink(bootstrap,scenario,run,null,liveAuthority
+                        ? ClusterNavigationJob.OutputLane.LIVE_JOURNAL : ClusterNavigationJob.OutputLane.JOURNAL,
                         c.path("entityTopic").asText(null),floor))
                 .name("Desktop authoritative journal and commit outbox").uid("fs-desktop-journal-sink-v1").slotSharingGroup("detector");
         return fused;
@@ -161,10 +175,15 @@ public final class DesktopLaneHooks {
             org.apache.flink.agents.api.AgentsExecutionEnvironment agents,
             SingleOutputStreamOperator<Tuple2<String,String>> fused, JsonNode config, String fusionJson, String url) throws Exception {
         var fusion=FusionConfig.fromJson(fusionJson).validate();
+        // Live multi-vessel recordings can produce review bursts. Watermarks
+        // and feedback share this bounded queue with outstanding comparisons.
+        // Give it its own task mailbox. The model's worker count stays fixed.
+        boolean live=config.has("liveRecordings") && config.path("liveCoordinator").asBoolean(false);
         var reviewed=AsyncDataStream.unorderedWait(fused.getSideOutput(FastLaneFusionFunction.REVIEWS),
                 new DesktopEvidenceIO(fusion,url,config),
-                Math.max(7000,fusion.slowTimeoutMs+250),TimeUnit.MILLISECONDS,64)
+                Math.max(7000,fusion.slowTimeoutMs+250),TimeUnit.MILLISECONDS,live?256:64)
                 .returns(Types.TUPLE(Types.STRING,Types.STRING,Types.STRING)).setParallelism(1);
+        if(live) reviewed.name("Live asynchronous visual review").disableChaining();
         var answers=agents.fromDataStream(reviewed,new org.apache.flink.api.java.functions.KeySelector<
                 Tuple3<String,String,String>,Tuple2<String,String>>() {
             public Tuple2<String,String> getKey(Tuple3<String,String,String> row){return Tuple2.of(row.f0,row.f1);}

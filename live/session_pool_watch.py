@@ -12,7 +12,6 @@ from arm import HOSTS, RUN, read
 from link import tls
 
 HOST=sys.argv[1]
-ROLES=[r for r,h in read(RUN/'pool.json')['roles'].items() if h==HOST]
 context=tls(False)
 key=(RUN/'worker.secret').read_text().strip()
 
@@ -68,7 +67,8 @@ def main():
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     active={};next_attempt={};next_heartbeat={}
     while not (RUN/'pool.stop').exists():
-        for role in ROLES:
+        roles=read(RUN/'pool.json')['roles']
+        for role in (r for r,h in roles.items() if h==HOST):
             try:
                 pid=guard(role)
                 if pid:

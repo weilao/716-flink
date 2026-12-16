@@ -19,6 +19,20 @@ class PlacementTest(unittest.TestCase):
         self.monitor.read=read
         self.monitor.poll()
 
+    def test_3090_card_one_waits_for_capacity_and_registration(self):
+        self.monitor.gpu_monitor=True
+        self.monitor.gpu_at=time.monotonic()
+        self.monitor.gpus["decoder-1"]={"freeMiB":2533,"totalMiB":24576,"eligible":False}
+        self.monitor.poll()
+        self.assertEqual(self.monitor.card("decoder-1")["title"],".189 · RTX 3090 #1")
+        self.assertEqual(self.monitor.card("decoder-1")["state"],"waiting_memory")
+        self.monitor.gpus["decoder-1"].update(freeMiB=23500,eligible=True)
+        self.monitor.poll()
+        self.assertEqual(self.monitor.card("decoder-1")["state"],"admitting")
+        self.registered["decoder-1"]=1
+        self.monitor.poll()
+        self.assertEqual(self.monitor.card("decoder-1")["state"],"standby")
+
     def test_a6000_waits_for_capacity_and_registration(self):
         self.monitor.gpu_monitor=True
         self.monitor.gpu_at=time.monotonic()
@@ -63,6 +77,19 @@ class PlacementTest(unittest.TestCase):
         self.assertFalse(self.monitor.poll()["fresh"])
         self.assertEqual(self.monitor.card("detector-76")["state"],"unknown")
         self.assertEqual(self.signals,[])
+
+    def test_terminal_attempt_is_not_initializing(self):
+        for job,task,expected in [('RESTARTING','FAILED','restarting'),
+                                  ('FAILED','FAILED','failed'),
+                                  ('FAILED','CANCELED','ended'),
+                                  ('CANCELED','CANCELED','ended')]:
+            with self.subTest(job=job,task=task):
+                slots={'detector-77':{'id':'detector-77','freeSlots':1}}
+                tasks=dict(detector=[dict(resource='detector-77',attempt=56,status=task)])
+                snapshot=self.monitor.format(job,slots,tasks,True)
+                card=next(c for c in snapshot['groups']['detector'] if c['id']=='detector-77')
+                self.assertEqual(card['state'],expected)
+                self.assertFalse(card['canStop'])
 
 
 if __name__=="__main__":

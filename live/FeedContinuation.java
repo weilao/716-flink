@@ -13,13 +13,14 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import static cn.ship716.nav.cluster.KafkaSupport.*;
 
-/** Resume the synchronous reference producer at a verified pair of Kafka offsets. */
+/** Resume the reference producer at a verified pair of Kafka offsets. */
 final class FeedContinuation {
     record Cursor(long nextSequence, int frameIndex, int clipNumber, int nextRow,
                   long wallUs, long elapsedUs, long lastEventUs, long lastEmittedUs) {}
-    record Row(int index, int framesThrough, boolean camera) {}
-    record SourceClip(List<Row> rows, int frames) {}
-    record Position(int clip, int row, long pass, int frames, boolean camera) {}
+    record Row(int index, int framesThrough, int imagesThrough, boolean imageLane, boolean radarEnd) {}
+    record SourceClip(List<Row> rows, int frames, int images, boolean split) {}
+    record Position(int clip, int row, long pass, int frames, boolean camera, long offset, int nextRow,
+                    boolean radarEnd) {}
     record Sample(TopicPartition partition, long offset, JsonNode message) {}
     private static final int TAIL = 3;
 
@@ -68,39 +69,57 @@ final class FeedContinuation {
         List<SourceClip> result = new ArrayList<>();
         for (Path path : clips) {
             List<NavInputEvent> events = read(c, path);
-            if (events.isEmpty() || events.get(0).boundary() == null ||
-                events.get(0).boundary().phase() != ClipBoundaryEvent.Phase.START)
-                throw new IOException("Recording has no initial START boundary: " + path);
-            List<Row> data = new ArrayList<>();
-            int frames = 0;
-            for (int i = 0; i < events.size(); i++) {
-                var ev = events.get(i);
-                if (ev.boundary() != null) continue;
-                if ((ev.frame() == null) == (ev.sweep() == null)) throw new IOException("Invalid input event");
-                if (ev.frame() != null) frames++;
-                data.add(new Row(i, frames, ev.frame() != null));
-            }
-            if (data.isEmpty()) throw new IOException("Empty recording: " + path);
-            result.add(new SourceClip(List.copyOf(data), frames));
+            result.add(plan(events, LiveBus.splitClips(c), result.isEmpty()));
         }
         return result;
     }
 
+    static SourceClip plan(List<NavInputEvent> events, boolean split, boolean first) throws IOException {
+        if (events.size()<3 || events.get(0).boundary()==null ||
+                events.get(0).boundary().phase()!=ClipBoundaryEvent.Phase.START ||
+                events.get(events.size()-1).boundary()==null ||
+                events.get(events.size()-1).boundary().phase()!=ClipBoundaryEvent.Phase.END)
+            throw new IOException("Incomplete recording boundaries");
+        var rows = new ArrayList<Row>();
+        int frames=0, images=0;
+        for(int i=0;i<events.size();i++) {
+            var event=events.get(i);
+            if(event.boundary()!=null) {
+                if (!split && !(first && i==0)) continue;
+                if (event.boundary().phase()==ClipBoundaryEvent.Phase.END)
+                    rows.add(new Row(i,frames,images,false,true));
+            } else if ((event.frame()==null)==(event.sweep()==null)) throw new IOException("Invalid input event");
+            if (event.frame()!=null) frames++;
+            boolean image=event.sweep()==null;
+            if (image) images++;
+            rows.add(new Row(i,frames,images,image,false));
+        }
+        if (frames==0) throw new IOException("Empty recording");
+        return new SourceClip(List.copyOf(rows),frames,images,split);
+    }
+
     static Position locate(List<SourceClip> index, long sequence) {
         if (sequence < 0) throw new IllegalArgumentException("Negative sequence");
-        if (sequence == 0) return new Position(0, 0, 0, 0, false);
-        long cycle = index.stream().mapToLong(x -> x.rows.size()).sum();
+        long size = index.stream().mapToLong(x -> x.rows.size()).sum();
+        // Legacy looping recordings only have one START in the entire run.
+        if (index.get(0).split && sequence>=size) throw new IllegalArgumentException("Past final clip");
+        long pass = sequence<size ? 0 : 1+(sequence-size)/(size-1);
+        long inCycle = pass==0 ? sequence : 1+(sequence-size)%(size-1);
         long cycleFrames = index.stream().mapToLong(SourceClip::frames).sum();
-        long pass = (sequence - 1) / cycle, inCycle = (sequence - 1) % cycle;
         long frames = Math.multiplyExact(pass, cycleFrames);
+        long images = frames;
         for (int i = 0; i < index.size(); i++) {
             SourceClip clip = index.get(i);
             if (inCycle < clip.rows.size()) {
                 Row row = clip.rows.get((int)inCycle);
-                return new Position(i, row.index, pass, Math.toIntExact(Math.addExact(frames, row.framesThrough)), row.camera);
+                long imageCount = Math.addExact(images,row.imagesThrough);
+                int next = (int)inCycle+1;
+                return new Position(i,row.index,pass,Math.toIntExact(Math.addExact(frames,row.framesThrough)),
+                        row.imageLane,row.imageLane ? imageCount-1 : sequence-imageCount,next,row.radarEnd);
             }
             inCycle -= clip.rows.size();
             frames += clip.frames;
+            images += clip.images;
         }
         throw new IllegalStateException("Missing recording position");
     }
@@ -183,8 +202,8 @@ final class FeedContinuation {
                 Position pos = locate(plan, seq);
                 if (pos.clip != cachedClip) { events = read(c, clips.get(pos.clip)); cachedClip = pos.clip; }
                 NavInputEvent ev = events.get(pos.row);
-                boolean image = ev.sweep() == null;
-                long relativeOffset = image ? pos.frames : seq - pos.frames - 1;
+                boolean image = pos.camera;
+                long relativeOffset = pos.offset;
                 if (!record.partition.topic().equals(image ? IMAGE : RADAR) ||
                     record.offset != Math.addExact(starts.get(record.partition),relativeOffset))
                     throw new IOException("Recording position disagrees with physical Kafka offset, sequence " + seq);
@@ -198,9 +217,10 @@ final class FeedContinuation {
                 Long previous = anchor.putIfAbsent(pass,wall);
                 if (previous != null && previous.longValue() != wall) throw new IOException("Recording time origin changed within clip");
                 ObjectNode expected = LiveBus.wire(c,clips.get(pos.clip),media,ev,initial,wall,seq,pos.frames,false);
+                if(pos.radarEnd) expected.put("radar_end",true);
                 if (!JSON.readTree(expected.toString()).equals(record.message))
                     throw new IOException("Recorded sensor payload differs at sequence " + seq);
-                cursor = new Cursor(Math.addExact(seq,1),pos.frames,pos.clip,pos.row+1,wall,
+                cursor = new Cursor(Math.addExact(seq,1),pos.frames,pos.clip,pos.nextRow,wall,
                     Math.subtractExact(ev.emittedAtUs(),initial),eventUs,emittedUs);
             }
             if (stable) {

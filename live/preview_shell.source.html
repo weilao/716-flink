@@ -1,7 +1,7 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
-<title>1 个航段实拍回放</title>
+<html lang="zh-CN" data-pool="console"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'">
+<title>航段在线观测 · 实拍与复核</title>
 <style>
 :root{color-scheme:light;--bg:#eef4f5;--surface:#fff;--ink:#12282e;--muted:#45616a;--line:#cfdee1;--accent:#006e69;--soft:#e4f4f1;--red:#a22721;--danger:#fff0eb;--safe:#075f36;--green:#e5f7eb}
 body.dark{color-scheme:dark;--bg:#102025;--surface:#182c32;--ink:#ecf8f9;--muted:#adcad0;--line:#37535c;--accent:#74dfca;--soft:#1f423f;--red:#ffb1a3;--danger:#482927;--safe:#a3f4bc;--green:#1c4233}
@@ -12,19 +12,56 @@ button,select{background:var(--surface);color:var(--ink);border:1px solid var(--
 [hidden]{display:none!important}.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.tab{text-align:left;padding:5px 10px}.tab strong{display:block;color:var(--muted);font-size:11px}.tab[aria-pressed=true],button[aria-pressed=true]{border-color:var(--accent);background:var(--soft);color:var(--accent)}
 .quad{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{overflow:hidden;border:1px solid var(--line);border-radius:11px;background:var(--surface);min-width:0}.card-head{padding:6px 10px;min-height:33px}.card-head span{text-align:right}.detect-status{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}#frameLag{background:var(--soft);color:var(--accent);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums}#frameLag[data-takeover="true"]{background:var(--danger);color:var(--red)}.card-head label{font-size:12px;white-space:nowrap}.card-head label input{vertical-align:middle}
 .canvas-wrap{position:relative;aspect-ratio:16/9;background:#0b1a22}.canvas-wrap canvas,.canvas-wrap img{display:block;width:100%;height:100%;object-fit:contain;cursor:zoom-in}.toggle{position:absolute;right:8px;top:8px;background:#14323bed;border-color:#8ab4bc;color:#fff;z-index:1;font-size:12px}
-.result{height:100%;min-height:0;overflow:auto;padding:6px 8px;display:grid;align-content:start;gap:4px}.status,.advice,.eventline,.distance{border-radius:8px;padding:4px 9px;background:var(--soft)}.status{font-size:15px;color:var(--accent)}.status.alert{background:var(--danger);color:var(--red)}.status.clear{background:var(--green);color:var(--safe)}.status small{display:block;margin-top:3px}.advice strong,.eventline strong{display:block;margin-bottom:2px}.distance,.eventline{background:var(--bg)}.advice,.eventline,.distance{font-size:12.5px;line-height:1.35}
+.navigation{display:flex;flex-direction:column;min-width:0}
+.result{min-height:0;overflow:auto;padding:6px 8px 4px}.status,.eventline,.distance{border-radius:8px;padding:4px 9px;background:var(--soft)}.status{font-size:15px;color:var(--accent)}.status.alert{background:var(--danger);color:var(--red)}.status.clear{background:var(--green);color:var(--safe)}.status small{display:block;margin-top:3px}.eventline strong{display:block;margin-bottom:2px}.distance,.eventline{background:var(--bg);font-size:12.5px;line-height:1.35}
+.flow{margin:auto 8px 8px;padding:8px 10px;border-radius:8px;background:var(--soft);font-size:13px}
+.flow header{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;color:var(--accent)}
+.flow header span{font-size:12px}.flow[data-busy=true] header span{color:var(--red);font-weight:600}
+.flow dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:6px 0 0}
+.flow dl div+div{border-left:1px solid var(--line);padding-left:10px}
+.flow dt{font-size:12px;color:var(--muted)}.flow dd{margin:1px 0 0;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+@media(max-width:480px){.flow dl{grid-template-columns:1fr}.flow dl div,.flow dl div+div{display:flex;justify-content:space-between;align-items:center;border:0;padding:2px 0}}
 .controls{margin-top:8px;justify-content:flex-start}.controls input{flex:1;min-width:100px;accent-color:var(--accent)}#counter{text-align:right;min-width:100px;font-variant-numeric:tabular-nums}.footnote{margin-top:5px}
 #modal{border:1px solid #6b8d96;border-radius:12px;background:#102025;color:white;margin:auto;padding:8px;max-width:96vw;max-height:96vh}#modal::backdrop{background:#030d13df}#zoom{display:block;max-width:calc(96vw - 18px);max-height:86vh;object-fit:contain}#close{color:white;background:#213b43;margin-bottom:6px;float:right}#zoomTitle{line-height:34px;padding:0 6px}
 @media(min-width:801px) and (max-height:930px){.shell{width:min(100% - 32px,max(760px,calc((100vh - 322px) * 16 / 9)),1216px)}}
 @media(max-width:800px){.tabs{grid-template-columns:repeat(2,minmax(0,1fr))}.quad{grid-template-columns:1fr}.result{height:auto;min-height:240px}.top{align-items:flex-start}}
+
+.shell{width:min(calc(100% - 28px),1680px)}.bar,.bar label{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.bar{margin:10px 0}.bar span,#connection{color:var(--muted);font-size:12px}.live-layout{display:grid;grid-template-columns:296px minmax(0,1fr);gap:12px;align-items:start}.live-layout aside{display:grid;gap:8px}.live-layout aside section{border:1px solid var(--line);border-radius:11px;background:var(--surface);overflow:hidden}.live-layout aside .head{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-bottom:1px solid var(--line)}#hwInfo,#hwEvents,#actionError{padding:5px 10px;font-size:12px;overflow-wrap:anywhere}#actionError:empty{display:none}.pool{padding:4px}.pool .card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;margin:4px;padding:5px 7px;border-left:3px solid var(--muted);border-radius:4px}.pool .card small{grid-column:1/-1;color:var(--muted)}.pool .card span{font-size:12px}.pool .running{border-left-color:var(--safe);background:var(--green)}.pool .standby{border-left-color:#c38b2d}.pool .offline{border-left-color:var(--red)}.pool button{width:max-content;font-size:12px;grid-column:1/-1}.ledger{max-height:112px;overflow-y:auto}.live-layout details{padding:6px 10px}.live-layout summary{cursor:pointer}.live-layout details p{font-size:12px;margin:3px 0}.stage{min-width:0}.controls{flex-wrap:wrap}.quad .canvas-wrap{min-height:0}.quad .result{display:block}.result>div+div{margin-top:4px}[hidden]{display:none!important}
+@media(max-width:1060px){.live-layout{grid-template-columns:226px minmax(0,1fr)}}
+@media(max-width:530px){header.top{flex-direction:column;align-items:flex-start;gap:2px}header.top .controls{margin-top:3px}header.top h1{font-size:22px}}
+@media(max-width:800px){.live-layout{display:flex;flex-direction:column}.stage,.live-layout aside{width:100%}.live-layout aside{grid-template-columns:repeat(2,minmax(0,1fr))}.quad .result{min-height:0}}
+.eventline .reviewPending{font-weight:650;color:var(--accent)}
+.eventline .reviewAge{font-size:.9em;opacity:.8}
 </style></head><body><main class="shell">
-<header class="top"><div><h1>12_clip030</h1><p id="subtitle">第五轮真集群在线实跑 · 1,517 帧</p></div><div class="controls"><button id="theme" type="button">深色</button><button id="full" type="button">全屏</button></div></header>
+<header class="top"><div><h1 id="stageTitle">航段在线观测</h1><p id="subtitle">正在连接真集群</p></div><div class="controls"><span id="connection" role="status"></span><button id="theme" type="button">深色</button><button id="full" type="button">全屏</button></div></header>
 <nav id="clips" class="tabs" aria-label="选择航段"></nav>
-<section class="quad" aria-label="四宫格回放">
-<article class="card"><header class="card-head"><h2>① 原始实拍</h2><span id="photoCaption"></span></header><div class="canvas-wrap" id="photoWrap"><img id="photo" alt="原始实拍" tabindex="0" role="button"></div></article>
+<div class="bar">
+  <label>航段 <select id="sectionSelect"></select></label>
+  <label>片段 <select id="clipSelect" aria-describedby="rangeDetail"></select></label>
+  <label>推流速率 <select id="paceSelect"><option value="1">1.0× 实时</option><option value="2">2.0×</option></select></label>
+  <label>检测并行度 <select id="opticalParallelism" aria-describedby="detectorCapacity"><option value="2" selected>2 · 双节点</option><option value="1">1 · 单节点</option></select></label>
+  <button id="deployBtn" disabled>部署并启动作业</button><button id="stopJobBtn" hidden>停止并卸载</button>
+  <span id="rangeDetail"></span><span id="detectorCapacity"></span><span id="phaseMessage" role="status">正在读取集群状态</span>
+</div>
+<div class="live-layout"><aside aria-label="主备硬件状态">
+<section><div class="head"><h2>Flink 作业</h2><span id="job">连接中</span></div><div id="hwInfo"></div></section>
+<section><div class="head"><h2>目标检测节点</h2><small>YOLO11n</small></div><div id="detectorCards" class="pool"></div></section>
+<section><div class="head"><h2>模型推理节点</h2><small>Qwen2.5-VL</small></div><div id="decoderCards" class="pool"></div></section>
+<section><div class="head"><h2>接管记录</h2></div><div id="hwEvents" class="ledger"></div><p id="actionError" role="status"></p></section>
+<section><details><summary>本场最近模型回复</summary><div id="modelNotes" aria-label="本场最近模型回复"></div></details></section></aside><div class="stage"><section class="quad" aria-label="四宫格回放">
+<article class="card"><header class="card-head"><h2>① 原始实拍</h2><span><span id="photoCaption"></span> · <span id="photoSendRate" title="按最近 2 秒的 Kafka 原图发送时间计算">发送 — 帧/秒</span></span></header><div class="canvas-wrap" id="photoWrap"><img id="photo" alt="原始实拍" tabindex="0" role="button"></div></article>
 <article class="card"><header class="card-head"><h2>② 目标识别</h2><div class="detect-status"><span id="detectCaption"></span><span id="frameLag" hidden></span></div></header><div class="canvas-wrap"><canvas id="vision" width="1920" height="1080" tabindex="0" role="button" aria-label="放大目标识别画面"></canvas></div></article>
 <article class="card"><header class="card-head"><h2>③ 雷达图像</h2><span id="radarCaption"></span><label><input id="radarDiagnostics" type="checkbox" autocomplete="off"> 算法诊断叠加</label></header><div class="canvas-wrap"><canvas id="radar" width="1920" height="1080" tabindex="0" role="button" aria-label="放大雷达画面"></canvas><button id="mode" class="toggle" type="button">雷达俯视图</button></div></article>
-<article class="card"><header class="card-head"><h2>④ 航行结果</h2><span id="frameCaption"></span></header><div class="canvas-wrap" style="background:var(--surface)"><div id="result" class="result"></div></div></article>
+<article class="card navigation"><header class="card-head"><h2>④ 航行结果</h2><span id="frameCaption"></span></header>
+<div id="result" class="result"></div>
+<section class="flow" id="flowPanel" aria-labelledby="flowHeading">
+  <header><strong id="flowHeading">实时流控与容错状态</strong><span id="flowState">等待首帧</span></header>
+  <dl>
+    <div id="samplingDetail"><dt>抽帧档位</dt><dd id="flowSampling">—</dd></div>
+    <div title="同一帧从原图写入 Kafka 到网关收到融合轨迹，不含浏览器渲染或慢道复核"><dt>快道端到端延迟</dt><dd id="flowLatency">—</dd></div>
+    <div id="takeoverDetail"><dt>最近主备接管</dt><dd id="flowTakeover">—</dd></div>
+  </dl>
+</section></article>
 </section>
-<footer><div class="controls"><button id="prev" type="button">上一步</button><button id="play" type="button">▶ 播放</button><button id="next" type="button">下一步</button><label>速度 <select id="speed"><option value="0.5">慢速</option><option value="1" selected>正常</option><option value="2">快速</option></select></label><label>身份视角 <select id="identityView"><option value="as-of">实时画面</option><option value="post-commit">纠正后全局</option></select></label><input id="scrub" type="range" min="0" max="0" value="0" aria-label="回放进度"><output id="counter"></output></div><p class="footnote">点击前三个画面放大。同步角标以原运行保存的雷达扫描时间为准，缺少记录时按实拍拍摄时间就近匹配。</p></footer>
+<footer><div class="controls"><button id="followLive" type="button" aria-pressed="true">实时跟随</button><button id="prev" type="button">上一步</button><button id="play" type="button">▶ 播放</button><button id="next" type="button">下一步</button><label>速度 <select id="speed"><option value="0.5">慢速</option><option value="1" selected>正常</option><option value="2">快速</option></select></label><label>身份视角 <select id="identityView"><option value="as-of">实时画面</option><option value="post-commit">纠正后全局</option></select></label><input id="scrub" type="range" min="0" max="0" value="0" aria-label="回放进度"><output id="counter"></output></div><p class="footnote">点击前三个画面放大。直播时原始实拍跟随相机，②③④跟随检测。暂停后可逐帧同步回看，点击实时跟随返回直播。</p></footer></div></div>
 </main><dialog id="modal" aria-labelledby="zoomTitle"><b id="zoomTitle"></b><button id="close" type="button">关闭</button><img id="zoom" alt="放大画面"></dialog>

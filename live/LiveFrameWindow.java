@@ -25,11 +25,15 @@ final class LiveFrameWindow {
         this.capacity = capacity;
     }
 
-    void beforeFrame(int published) throws Exception {
-        if (capacity <= 0) return;
+    long beforeFrame(int published) throws Exception {
+        if (capacity <= 0) return 0;
+        long start=System.nanoTime();
+        boolean blocked=false;
         while (!canSend(published, readWatermark(), System.nanoTime())) {
+            blocked=true;
             TimeUnit.MILLISECONDS.sleep(12);
         }
+        return blocked ? System.nanoTime()-start : 0;
     }
 
     private int readWatermark() throws IOException {

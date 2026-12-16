@@ -23,6 +23,7 @@ public final class Phase2AsyncReviewFunction extends RichAsyncFunction<Tuple3<St
     private final boolean visualEnabled, textEnabled;
     private transient Phase2ReviewService service;
     private transient ExecutorService relinkWorker;
+    private transient java.util.concurrent.ThreadPoolExecutor inspectionWorker;
 
     public Phase2AsyncReviewFunction(FusionConfig config, String visualUrl, String textUrl,
                                      boolean visualEnabled, boolean textEnabled) {
@@ -35,6 +36,16 @@ public final class Phase2AsyncReviewFunction extends RichAsyncFunction<Tuple3<St
 
     @Override public void open(OpenContext ignored) {
         service = new Phase2ReviewService(visualUrl, textUrl, visualEnabled, textEnabled);
+        if (config.liveVisualChecks && visualEnabled && !textEnabled) {
+            // Best-effort observations must never occupy a relink worker or
+            // build an unbounded backlog behind a stalled GPU.
+            inspectionWorker = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(1), task -> {
+                        var thread = new Thread(task, "fa04-vessel-check");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+        }
         if (!textEnabled) relinkWorker = Executors.newFixedThreadPool(config.slowConcurrency, task -> {
             var thread = new Thread(task, "fa04-relink");
             thread.setDaemon(true);
@@ -56,7 +67,18 @@ public final class Phase2AsyncReviewFunction extends RichAsyncFunction<Tuple3<St
             return;
         }
         CompletableFuture<NavigationReviewAgent.Answer> review;
-        if (input.anomaly().type() == AnomalyEvent.Type.OCCLUSION_RELINK) {
+        if (config.liveVisualChecks && input.anomaly().detail() != null
+                && input.anomaly().detail().startsWith("live_visual_")) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(8_000, config.slowTimeoutMs));
+            try {
+                review = inspectionWorker == null
+                        ? CompletableFuture.completedFuture(NavigationReviewAgent.fallback(input, "model_disabled"))
+                        : CompletableFuture.supplyAsync(() -> NavigationReviewAgent.inspectVessel(
+                                input, config, visualUrl, deadline), inspectionWorker);
+            } catch (java.util.concurrent.RejectedExecutionException full) {
+                review = CompletableFuture.completedFuture(NavigationReviewAgent.fallback(input, "inspection_busy"));
+            }
+        } else if (input.anomaly().type() == AnomalyEvent.Type.OCCLUSION_RELINK) {
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.slowTimeoutMs);
             review = CompletableFuture.supplyAsync(() -> System.nanoTime() >= deadline
                     ? NavigationReviewAgent.fallback(input, "slow_timeout")
@@ -98,6 +120,7 @@ public final class Phase2AsyncReviewFunction extends RichAsyncFunction<Tuple3<St
     }
 
     @Override public void close() {
+        if (inspectionWorker != null) inspectionWorker.shutdownNow();
         if (relinkWorker != null) relinkWorker.shutdownNow();
         if (service != null) service.close();
     }

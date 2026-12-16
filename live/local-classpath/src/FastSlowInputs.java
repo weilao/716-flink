@@ -1,6 +1,8 @@
 package org.example.marine.embedded;
 
 import cn.ship716.nav.cluster.DesktopLaneHooks;
+import cn.ship716.nav.cluster.LiveBridge;
+import cn.ship716.nav.cluster.LiveMotionReference;
 import cn.ship716.nav.contract.CameraMotionEstimate;
 import cn.ship716.nav.contract.DetectionBox;
 import cn.ship716.nav.contract.DetectionResult;
@@ -31,8 +33,19 @@ public final class FastSlowInputs {
         return ((ObjectNode)JSON.readTree(FusedReplayJob.request(snapshot,version,photos))).put("workType","REPORT").toString();
     }
 
-    static final class CameraMap extends RichMapFunction<Tuple3<String,String,String>,Tuple3<String,String,String>> {
+    static final class CameraMap extends RichMapFunction<Tuple3<String,String,String>,Tuple3<String,String,String>>
+            implements org.apache.flink.streaming.api.checkpoint.CheckpointedFunction {
         private final String config;
+        private transient LiveMotionReference motionReference;
+        @Override public void initializeState(org.apache.flink.runtime.state.FunctionInitializationContext context) throws Exception {
+            var cfg = JSON.readTree(config);
+            if (!cfg.path("bounded").asBoolean(true) && "live".equals(cfg.path("mediaMode").asText())
+                    && cfg.path("liveAdaptiveSampling").asBoolean(false))
+                motionReference = new LiveMotionReference(context);
+        }
+        @Override public void snapshotState(org.apache.flink.runtime.state.FunctionSnapshotContext context) throws Exception {
+            if (motionReference != null) motionReference.snapshot();
+        }
         private transient NativeSession session;
         private transient boolean adaptive;
         private transient DesktopModelWork.Media media;
@@ -40,8 +53,10 @@ public final class FastSlowInputs {
         private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(CameraMap.class);
         private transient String clockUrl,runId;
         private transient long clockBaseMs,clockBaseNs,admissionMs,lastFrame,lastAge;
-        private transient boolean lastOk;
-        private transient org.apache.flink.metrics.Counter rejected,inferred;
+        private transient boolean lastOk, draining;
+        private transient org.apache.flink.metrics.Counter rejected,inferred,bridged;
+        private transient LiveBridge bridge;
+        private transient long lastMeasuredUs;
         private void calibrateClock() {
         clockBaseNs=System.nanoTime();clockBaseMs=System.currentTimeMillis();
         long best=Long.MAX_VALUE;
@@ -62,6 +77,17 @@ public final class FastSlowInputs {
         LOG.info("live_camera_clock run={} calibrated={} rttNs={} offsetMs={}",runId,best!=Long.MAX_VALUE,best,nowMs()-System.currentTimeMillis());
     }
     private long nowMs(){return clockBaseMs+(System.nanoTime()-clockBaseNs)/1_000_000;}
+        private transient boolean refreshAfterExpiry;
+        private boolean expired(JsonNode pair) {
+            if (!adaptive) return false;
+            lastAge=nowMs()-pair.required("publishedAtMs").asLong();
+            if (!bridge.expired(lastAge)) return false;
+            refreshAfterExpiry=true;
+            lastOk=false;
+            draining=false;
+            rejected.inc();
+            return true;
+        }
 
             CameraMap(String config){this.config=config;}
         @Override public void open(OpenContext ctx) throws Exception {
@@ -70,15 +96,21 @@ public final class FastSlowInputs {
             if ("live".equals(cfg.path("mediaMode").asText()))
                 liveRoot=java.nio.file.Path.of(cfg.required("frames").asText()).resolve("live-media").toRealPath();
             else media = new DesktopModelWork.Media(cfg);
-            if (adaptive && cfg.path("liveCoordinator").asBoolean(false)) {
+            if (adaptive) {
                 clockUrl=cfg.required("desktopVisualUrl").asText()+"/health";runId=cfg.required("runId").asText();
-                admissionMs=cfg.path("liveDetectorAdmissionMs").asLong(140);
-                if(admissionMs<=0)throw new IllegalArgumentException("Invalid liveDetectorAdmissionMs");
+                if(cfg.path("liveCoordinator").asBoolean(false)) {
+                    admissionMs=cfg.path("liveDetectorAdmissionMs").asLong(140);
+                    if(admissionMs<=0)throw new IllegalArgumentException("Invalid liveDetectorAdmissionMs");
+                }
                 calibrateClock();
                 var g=getRuntimeContext().getMetricGroup();rejected=g.counter("liveFramesAgeRejected");inferred=g.counter("liveFramesInferred");
+                bridge=new LiveBridge(cfg);
+                bridged=g.counter("liveBridgeInferred");
                 g.gauge("liveLastInferredFrame",()->lastFrame);g.gauge("liveLastInferenceAgeMs",()->lastAge);
             }
             if (adaptive) ((ObjectNode)cfg).put("moduleDir", liveModules(cfg).toString());
+            if (motionReference != null)
+                motionReference.open((ObjectNode)cfg,liveRoot,getRuntimeContext().getMetricGroup());
             session = new NativeSession("fastslow-camera",cfg.toString());
         }
         // Localize the matching Python overlay from the submitted job on every standby.
@@ -129,8 +161,18 @@ public final class FastSlowInputs {
             var envelope=FastLaneEnvelope.decode(JSON,pair==null?row.f2:pair.required("wire").textValue());
             var frame=envelope.event().frame();
             if(frame==null || envelope.detection()!=null) throw new IllegalArgumentException("Expected an undetected frame");
+            if (expired(pair)) return LiveBridge.skipped(row,envelope);
             ObjectNode ref;
-            if (liveRoot!=null) ref=liveRef(frame.frameRef(),frame.frameIndex(),frame.eventTimeUs());
+            if (liveRoot!=null) {
+                try {
+                    ref=liveRef(frame.frameRef(),frame.frameIndex(),frame.eventTimeUs());
+                } catch (java.nio.file.NoSuchFileException missing) {
+                    if(!adaptive)throw missing;
+                    var unavailable=new DetectionResult(frame.scenarioId(),frame.runId(),frame.eventTimeUs(),
+                            frame.emittedAtUs(),java.util.List.of(),0,"missing","live-sampled-onnx");
+                    return Tuple3.of(row.f0,row.f1,FastLaneEnvelope.encode(JSON,envelope.withDetection(unavailable)));
+                }
+            }
             else ref=(ObjectNode)media.frame(frame.clipId(), frame.frameIndex(),frame.eventTimeUs(),frame.frameRef());
             DetectionResult detection;
             if(envelope.event().simulateDetectionTimeout()) {
@@ -140,21 +182,38 @@ public final class FastSlowInputs {
                 var request=JSON.createObjectNode();
                 request.set("frame",ref);
                 if(liveRoot==null && frame.frameIndex()>1) request.set("previous",media.byIndex(frame.clipId(),frame.frameIndex()-1));
-                if(pair!=null && pair.has("previous")) {
+                if(!adaptive && pair!=null && pair.has("previous")) {
                     var p=pair.required("previous");
                     request.set("previous",liveRef(p.required("path").asText(),p.required("frameIndex").asInt(),p.required("eventTimeUs").asLong()));
                 }
+                boolean anchor=adaptive && pair!=null && pair.path("liveBridge").asBoolean();
                 if(admissionMs>0){
                     lastAge=nowMs()-pair.required("publishedAtMs").asLong();
-                    if(lastAge>admissionMs && lastOk && !pair.path("clipFirst").asBoolean()){
+                    boolean first=refreshAfterExpiry || pair.path("clipFirst").asBoolean() || pair.path("forceFresh").asBoolean();
+                    if (first || lastAge<=admissionMs) draining=false;
+                    anchor=first ? bridge.catchingUp(lastAge)
+                            : lastAge>admissionMs && bridge.protect(anchor,draining,lastAge,lastMeasuredUs,frame.eventTimeUs());
+                    if(lastAge>admissionMs && lastOk && !first && !anchor){
                         var skip=new DetectionResult(frame.scenarioId(),frame.runId(),frame.eventTimeUs(),frame.emittedAtUs(),
-                                java.util.List.of(),0,"skipped","live-coast");
+                                java.util.List.of(),0,"skipped","live-admission-coast");
                         rejected.inc();
                         return Tuple3.of(row.f0,row.f1,FastLaneEnvelope.encode(JSON,envelope.withDetection(skip)));
                     }
                 }
+                if(motionReference!=null)motionReference.pair(request,frame,pair.path("clipFirst").asBoolean());
+                // Media lookup and motion preparation may have used up the remaining TTL.
+                if (expired(pair)) return LiveBridge.skipped(row,envelope);
+                refreshAfterExpiry=false;
                 var result=JSON.readTree((String)session.call("infer",request.toString()));
                 if(admissionMs>0){lastOk="ok".equals(result.path("status").asText());lastFrame=frame.frameIndex();inferred.inc();
+                    if(lastOk){
+                        lastMeasuredUs=frame.eventTimeUs();
+                        if(anchor){
+                            draining=true;
+                            bridged.inc();
+                            if(bridged.getCount()==1) LOG.info("live_bridge_infer run={} frame={} ageMs={} intervalUs={}",runId,lastFrame,lastAge,bridge.intervalUs);
+                        }
+                    }
                     if(inferred.getCount()==1)LOG.info("live_first_arm_infer run={} frame={} ageMs={}",runId,lastFrame,lastAge);
                 }
                 if(result.required("pid").asLong()!=ProcessHandle.current().pid()) throw new IllegalStateException("Detector PID differs");
@@ -165,8 +224,10 @@ public final class FastSlowInputs {
                 CameraMotionEstimate motion=m.isObject()?new CameraMotionEstimate(m.required("dx_px").asDouble(),m.required("dy_px").asDouble(),
                         m.required("confidence").asDouble(),m.required("inlier_fraction").asDouble(),m.required("residual_px").asDouble(),
                         m.required("image_width").asInt(),m.required("image_height").asInt(),m.required("previous_frame_index").asInt()):null;
+                if(motionReference!=null)motion=motionReference.finish(request,frame,result,motion);
                 detection=new DetectionResult(frame.scenarioId(),frame.runId(),frame.eventTimeUs(),frame.emittedAtUs(),boxes,
-                        result.required("inferenceMs").asDouble(),result.required("status").asText(),adaptive?"live-sampled-onnx":"embedded-onnx",null,motion);
+                        result.required("inferenceMs").asDouble(),result.required("status").asText(),
+                        anchor?"live-bridge-onnx":adaptive?"live-sampled-onnx":"embedded-onnx",null,motion);
             }
             return Tuple3.of(row.f0,row.f1,FastLaneEnvelope.encode(JSON,envelope.withDetection(detection)));
         }

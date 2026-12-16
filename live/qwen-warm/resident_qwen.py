@@ -30,6 +30,7 @@ class Resident:
             # Same native options as QwenOperator.open(), including its KV connector.
             self.template.update(saveKv=True, asyncKvSnapshot=True, incrementalKv=False)
         self.engine = None
+        self.prepared_token_wal = None
         self.preload()
 
     def mark(self, state, **details):
@@ -48,7 +49,14 @@ class Resident:
             verify_model(self.template)
             self.engine = VllmDecoder(self.template, standby=True)
             assert self.engine.progress is None
-            self.mark("warm", progressOwner=False)
+            if self.template.get("recoveryMode") == "independent_kv" and self.template.get("qwenProgressArenaMode") == "m8":
+                if self.template.get("qwenProgressPreallocateTokenWal", True):
+                    from marine_vllm_progress import prepare_token_wal
+                    try:
+                        self.prepared_token_wal = prepare_token_wal(self.template, self.state.parent)
+                    except OSError as error:
+                        print("resident_qwen WAL reserve unavailable:", error, flush=True)
+            self.mark("warm", progressOwner=False, tokenWalPrepared=self.prepared_token_wal is not None)
         except BaseException:
             self.mark("failed")
             raise
@@ -65,16 +73,28 @@ class Resident:
                 verify_model(cfg)
                 self.session = uuid.uuid4().hex
                 self.engine = VllmDecoder(cfg, standby=True)
-            self.engine.bind_request_runtime(cfg)
+            reserve = self.prepared_token_wal if cfg.get("qwenProgressPreallocateTokenWal", True) else None
+            self.engine.bind_request_runtime(cfg, reserve)
+            store = self.engine.progress.token_store if self.engine.progress is not None else None
             self.mark("active", reused=reused, differences=differences,
-                      progressOwner=self.engine.progress is not None)
+                      progressOwner=self.engine.progress is not None,
+                      tokenWalReused=bool(store and store.initial_wal_reused),
+                      tokenWalInitMs=store.initial_wal_ns / 1e6 if store else None)
         except BaseException:
             self.release()
             self.mark("failed")
             raise
+        finally:
+            self.discard_wal_reserve()
 
     def release(self):
+        self.discard_wal_reserve()
         if self.engine is not None:
             self.engine.close()
             self.engine = None
         self.mark("released", progressOwner=False)
+
+    def discard_wal_reserve(self):
+        if self.prepared_token_wal is not None:
+            self.prepared_token_wal.unlink(missing_ok=True)
+            self.prepared_token_wal = None

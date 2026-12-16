@@ -1,0 +1,86 @@
+[
+  {"directory": "01_20221007_1504_白天单段航行", "clips": [
+    {"folder": "01_clip109", "frames": 2525, "durationMs": 105107}
+  ]},
+  {"directory": "02_20221007_1537_白天连续航段", "clips": [
+    {"folder": "01_clip110", "frames": 2646, "durationMs": 110233},
+    {"folder": "02_clip104", "frames": 1277, "durationMs": 53141},
+    {"folder": "03_clip097", "frames": 1179, "durationMs": 49061},
+    {"folder": "04_clip105", "frames": 290, "durationMs": 12037},
+    {"folder": "05_clip106", "frames": 704, "durationMs": 29278},
+    {"folder": "06_clip098", "frames": 540, "durationMs": 22397},
+    {"folder": "07_clip099", "frames": 663, "durationMs": 27567}
+  ]},
+  {"directory": "03_20221007_1713_黄昏连续航段", "clips": [
+    {"folder": "01_clip100", "frames": 750, "durationMs": 31194},
+    {"folder": "02_clip101", "frames": 875, "durationMs": 36388},
+    {"folder": "03_clip107", "frames": 605, "durationMs": 25148},
+    {"folder": "04_clip108", "frames": 506, "durationMs": 21024},
+    {"folder": "05_clip102", "frames": 1635, "durationMs": 68040},
+    {"folder": "06_clip103", "frames": 1110, "durationMs": 46180}
+  ]},
+  {"directory": "04_20221008_1340_白天连续航段A", "clips": [
+    {"folder": "01_clip070", "frames": 259, "durationMs": 10956},
+    {"folder": "02_clip071", "frames": 379, "durationMs": 15995},
+    {"folder": "03_clip072", "frames": 181, "durationMs": 7619}
+  ]},
+  {"directory": "05_20221008_1403_白天短航段B", "clips": [
+    {"folder": "01_clip075", "frames": 358, "durationMs": 15105}
+  ]},
+  {"directory": "06_20221008_1418_白天连续航段C", "clips": [
+    {"folder": "01_clip082", "frames": 240, "durationMs": 10122},
+    {"folder": "02_clip083", "frames": 145, "durationMs": 6080},
+    {"folder": "03_clip084", "frames": 212, "durationMs": 8951},
+    {"folder": "04_clip086", "frames": 346, "durationMs": 14618}
+  ]},
+  {"directory": "07_20221029_1347_白天连续航段", "clips": [
+    {"folder": "01_clip005", "frames": 924, "durationMs": 38598},
+    {"folder": "02_clip006", "frames": 1469, "durationMs": 61129}
+  ]},
+  {"directory": "08_20221128_1431_苏州连续航段A", "clips": [
+    {"folder": "01_clip010", "frames": 1277, "durationMs": 53126},
+    {"folder": "02_clip012", "frames": 1598, "durationMs": 66487},
+    {"folder": "03_clip013", "frames": 634, "durationMs": 26355},
+    {"folder": "04_clip018", "frames": 1574, "durationMs": 65495},
+    {"folder": "05_clip021", "frames": 963, "durationMs": 40054},
+    {"folder": "06_clip022", "frames": 1487, "durationMs": 61875},
+    {"folder": "07_clip023", "frames": 1239, "durationMs": 51543},
+    {"folder": "08_clip024", "frames": 1225, "durationMs": 50962},
+    {"folder": "09_clip026", "frames": 1304, "durationMs": 54249},
+    {"folder": "10_clip028", "frames": 1525, "durationMs": 63447},
+    {"folder": "11_clip029", "frames": 461, "durationMs": 19157},
+    {"folder": "12_clip030", "frames": 1517, "durationMs": 63120},
+    {"folder": "13_clip031", "frames": 945, "durationMs": 39303},
+    {"folder": "14_clip032", "frames": 864, "durationMs": 35926},
+    {"folder": "15_clip033", "frames": 1335, "durationMs": 55542},
+    {"folder": "16_clip034", "frames": 1393, "durationMs": 57958},
+    {"folder": "17_clip037", "frames": 655, "durationMs": 27229},
+    {"folder": "18_clip038", "frames": 1452, "durationMs": 60410},
+    {"folder": "19_clip041", "frames": 780, "durationMs": 32434}
+  ]},
+  {"directory": "09_20221128_1528_多船并发航段B", "clips": [
+    {"folder": "01_clip043", "frames": 1394, "durationMs": 57996}
+  ]},
+  {"directory": "10_20221128_1550_长时连续航段C", "clips": [
+    {"folder": "01_clip062", "frames": 2213, "durationMs": 92112},
+    {"folder": "02_clip047", "frames": 3792, "durationMs": 157864},
+    {"folder": "03_clip048", "frames": 1886, "durationMs": 78497},
+    {"folder": "04_clip049", "frames": 3176, "durationMs": 132212}
+  ]},
+  {"directory": "11_20221203_1255_多船交会航段A", "clips": [
+    {"folder": "01_clip064", "frames": 991, "durationMs": 41222},
+    {"folder": "02_clip065", "frames": 1457, "durationMs": 60623}
+  ]},
+  {"directory": "12_20221203_1323_白天连续航段B", "clips": [
+    {"folder": "01_clip067", "frames": 1541, "durationMs": 64134},
+    {"folder": "02_clip068", "frames": 1046, "durationMs": 43520},
+    {"folder": "03_clip052", "frames": 1793, "durationMs": 74628},
+    {"folder": "04_clip053", "frames": 496, "durationMs": 20617},
+    {"folder": "05_clip054", "frames": 1236, "durationMs": 51434},
+    {"folder": "06_clip055", "frames": 454, "durationMs": 18866},
+    {"folder": "07_clip069", "frames": 957, "durationMs": 39815},
+    {"folder": "08_clip058", "frames": 1251, "durationMs": 52059},
+    {"folder": "09_clip060", "frames": 1235, "durationMs": 51371},
+    {"folder": "10_clip061", "frames": 1858, "durationMs": 77327}
+  ]}
+]

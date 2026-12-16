@@ -57,6 +57,12 @@ def start_decoder(run, role, uuid, initial, flags, common, spawn):
                VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_NO_USAGE_STATS="1",
                TORCHINDUCTOR_CACHE_DIR=str(run/"data/inductor"), VLLM_CACHE_ROOT=str(run/"data/vllm"),
                HF_HOME=str(run/"data/hf"), TRITON_CACHE_DIR=str(run/"data/triton"))
+    kv_cache_gib = flags.get("qwenKvCacheGiBByRole", {}).get(role)
+    env.pop("FLINK_DECODER_KV_CACHE_BYTES", None)
+    if kv_cache_gib is not None:
+        if type(kv_cache_gib) is not int or kv_cache_gib <= 0:
+            raise ValueError(f"{role}: expected a positive integer KV cache size in GiB")
+        env["FLINK_DECODER_KV_CACHE_BYTES"] = str(kv_cache_gib * (1 << 30))
     if resident:
         env.update(QWEN_POOL_PYTHON=flags["vllmPython"], QWEN_POOL_MODULES=flags["moduleDir"],
                    QWEN_POOL_STATUS=str(pool / (role+"-warm.json")), QWEN_POOL_ROLE=role,

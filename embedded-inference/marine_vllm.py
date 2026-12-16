@@ -201,6 +201,7 @@ class VllmDecoder:
             self.desktop_processor = AutoProcessor.from_pretrained(model, local_files_only=True)
             format_fields.append("desktop-original-jpeg-v1")
         self.format = digest(encode(format_fields).encode())
+        kv_cache_bytes = os.environ.get("FLINK_DECODER_KV_CACHE_BYTES")
         args = EngineArgs(model=model, tokenizer=model, dtype=dtype, trust_remote_code=False,
                           max_model_len=self.context, max_num_seqs=self.slots,
                           max_num_batched_tokens=int(config.get("vllmPrefillTokens", 2048)),
@@ -208,6 +209,7 @@ class VllmDecoder:
                           distributed_executor_backend="uni", enforce_eager=True, async_scheduling=False,
                           block_size=16, enable_prefix_caching=prefix_caching or self.m8, enable_chunked_prefill=True,
                           gpu_memory_utilization=float(config.get("vllmGpuMemoryUtilization", 0.9)),
+                          kv_cache_memory_bytes=int(kv_cache_bytes) if kv_cache_bytes else None,
                           limit_mm_per_prompt={"image": 33 if self.desktop else (2 if self.separate else int(self.photo_mode or self.mixed)), "video": 0},
                           generation_config="vllm", disable_log_stats=True,
                           structured_outputs_config=StructuredOutputsConfig(backend="xgrammar"),
@@ -671,10 +673,12 @@ class VllmDecoder:
             if self.progress is not None:
                 self.progress.before_step()
             timing = self.audit is not None and self.config.get("kvSnapshotTimingAudit", False)
-            before = time.monotonic_ns() if timing else 0
+            adaptive = self.progress is not None and self.m8 and self.progress.auto_token_lag
+            before = time.monotonic_ns() if timing or adaptive else 0
             outputs = self.engine.step()
+            completed = time.monotonic_ns() if before else 0
             if timing:
-                self._event("decode_step_complete", startNs=before, completedNs=time.monotonic_ns(),
+                self._event("decode_step_complete", startNs=before, completedNs=completed,
                             sequences=len(self.active), outputs=len(outputs))
             # vLLM can finish a prefill chunk without returning RequestOutput.
             # The worker acknowledges a load only after its device copy completes.
@@ -696,6 +700,7 @@ class VllmDecoder:
                     seq.restore_end = 0
             by_output = ({f"{s.key}#hybrid-seed" if s.hybrid_restore else s.key:s for s in self.active.values()}
                          if self.m8 else self.active)
+            decoded = False
             for output in outputs:
                 seq = by_output[output.request_id]
                 if seq.hybrid_restore is not None:
@@ -709,6 +714,7 @@ class VllmDecoder:
                     raise RuntimeError("Missing worker acknowledgement for imported KV")
                 if output.finished and new and new[-1] in self.stop_ids:
                     new.pop()
+                decoded |= bool(seq.selected and new)
                 if new and not seq.selected:
                     self._event("first_output_token", key=seq.key, stage=seq.stage, tokenId=new[0])
                 if new and seq.first_resumed_output:
@@ -749,7 +755,7 @@ class VllmDecoder:
                         seq.prefill_end = min(position, max(0, len(seq.prompt) - 1))
                         changes[seq.key]["prefillEnd"] = seq.prefill_end
             if self.progress is not None:
-                self.progress.after_step()
+                self.progress.after_step(completed - before if adaptive and decoded else 0)
         return encode(changes)
 
     def can_admit_async(self, raw, progress):

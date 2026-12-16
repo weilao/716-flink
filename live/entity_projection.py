@@ -26,6 +26,7 @@ EVENT_FIELDS = ('eventId', 'revisionId', 'canonicalEntityId', 'entityVersion',
                 'type', 'decision', 'reason', 'status', 'alert', 'operation', 'rollbackOf',
                 'decisionAudit', 'executionStatus', 'trackletIdentity', 'targetInvariant')
 OPERATIONS = {'MERGE_ENTITY', 'SPLIT_ENTITY', 'TOMBSTONE', 'REJECT_FALSE_TRACK', 'ROLLBACK'}
+COAST_US = 800_000
 
 
 def normalized(value):
@@ -327,7 +328,8 @@ class EntityProjection:
             track = observation.get('track') or observation
             event = {k: row[k] for k in ('scenarioId', 'runId', 'clipId', 'frameIndex', 'eventTimeUs', 'emittedAtUs') if k in row}
             event.update(type='entity_track', track=track, observation=observation,
-                         canonicalEntityId=track.get('canonicalEntityId'), entityVersion=track.get('entityVersion', 0))
+                         canonicalEntityId=track.get('canonicalEntityId'), entityVersion=track.get('entityVersion', 0),
+                         detectionStatus=row.get('detectionStatus'))
             event['eventId'] = stable_id(event, 'tracks')
             if not compatible(event, scope):
                 continue
@@ -341,7 +343,7 @@ class EntityProjection:
         event['eventId'] = stable_id(event, 'tracks')
         self.accept(event)
 
-    def snapshot(self, row, mode='as-of'):
+    def snapshot(self, row, mode='as-of', *, prior_labels=None, coast_us=COAST_US):
         if mode not in ('as-of', 'post-commit'):
             raise ValueError(f'Unknown identity view: {mode}')
         row = normalized(row)
@@ -363,7 +365,7 @@ class EntityProjection:
                 tracks[key] = event
             track = event['track']
             number, owner = track.get('operatorNumber'), track.get('canonicalEntityId') or root_of(event)
-            if owner and type(number) is int and (owner not in numbers or event_order(event) > numbers[owner][0]):
+            if owner and type(number) is int and number >= 0 and (owner not in numbers or event_order(event) > numbers[owner][0]):
                 numbers[owner] = (event_order(event), number)
         topology = Topology(samples)
         for change in ordered_changes(all_events if mode == 'post-commit' else events):
@@ -407,10 +409,14 @@ class EntityProjection:
             representative = max(members, key=lambda e: (any(observed(e, through)), version(e), *event_order(e)))
             entity_version = max([topology.versions.get(root, 0)] + [version(e) if root == root_of(e) else 0 for e in members])
             number = numbers[root][1] if root in numbers else None
-            label = None if number is None else f'船 #{number}' if number else '待核实'
+            label = f'船 #{number}' if number else None
+            if number is None and root != root_of(representative) and prior_labels:
+                # A committed merge can point to a survivor absent from this
+                # frame. Only use its already-published, as-of public label.
+                label = prior_labels.get(root)
             objects.append(render_object(representative, root, entity_version, phase,
                                         by_root[root], topology.transitions.get(root), label=label, through=through,
-                                        operator_number=number))
+                                        operator_number=number, coast_us=coast_us))
         legacy = {}
         for event in self.legacy[scope]:
             if timestamp(event) != through:
@@ -427,10 +433,10 @@ class EntityProjection:
                 projected = presentation_id(observation)
                 if projected != member:
                     objects.append(render_object(event, None, 0, 'TENTATIVE', legacy_alerts[member], None,
-                                                 through=through, presentation=topology.resolve(projected)))
+                                                 through=through, presentation=topology.resolve(projected), coast_us=coast_us))
                 else:
                     objects.append(render_object(event, None, 0, 'LEGACY', legacy_alerts[member], None,
-                                                 '待确认', through=through))
+                                                 '待确认', through=through, coast_us=coast_us))
         aliases = {source: topology.resolve(source) for source in sorted(topology.parents)
                    if topology.resolve(source) is not None and topology.resolve(source) not in topology.removed
                    and source != topology.resolve(source)}
@@ -441,7 +447,8 @@ class EntityProjection:
         for event in sorted(self.display[scope], key=event_order):
             if not prior < timestamp(event) <= through:
                 continue
-            if event.get('source') == 'entities' and not (event.get('operation') or event.get('identityChange')):
+            if event.get('source') == 'entities' and not (event.get('operation') or event.get('identityChange')
+                                                          or is_track_loss(event)):
                 continue
             identifier = event['eventId']
             receipt = event.get('revisionReceipt') or {}
@@ -469,11 +476,25 @@ class EntityProjection:
                     tombstones=sorted(topology.removed), events=visible_events, alert=any(o['alertActive'] for o in objects))
 
 
-def _default_ship_label(root, target_id):
-    match = re.search(r'(\d+)$', str(root or '')) if root else None
-    if match:
-        return f'船 #{int(match.group(1))}'
-    return '待确认'
+def is_track_loss(event):
+    audit = event.get('decisionAudit') or {}
+    return audit.get('stage') == 'DORMANT_POOL' and audit.get('outcome') == 'LOST'
+
+
+def visual_state(event, vision):
+    """Keep sensor support independent of whether a public number has been assigned."""
+    if vision:
+        return 'MEASURED'
+    status = event.get('detectionStatus')
+    # An intentional skip cannot clear a previous real miss. A failed detector
+    # provides no negative evidence and must not be counted as a fresh miss.
+    if (event['track'].get('missedFrames') or 0) > 0 or status in ('ok', 'cached'):
+        return 'OCCLUDED'
+    if status == 'skipped':
+        return 'COAST'
+    return 'UNAVAILABLE'
+
+
 def observed(event, through):
     track = event.get('track') or {}
     observation = event.get('observation') or {}
@@ -497,7 +518,7 @@ def box_coordinates(estimate):
 
 
 def render_object(event, root, entity_version, phase, alerts, transition, label=None, through=None, presentation=None,
-                  operator_number=None):
+                  operator_number=None, coast_us=COAST_US):
     through = timestamp(event) if through is None else through
     track = event.get('track') or {}
     observation = event.get('observation') or {}
@@ -509,6 +530,12 @@ def render_object(event, root, entity_version, phase, alerts, transition, label=
     predicted = (box_coordinates(prediction.get('box'))
                  if not vision and snapshot.get('snapshotTimeUs') == through
                  and through <= prediction.get('validUntilUs', -1) else None)
+    # Use the sensor clock, never receipt time or the timestamp of a prediction.
+    support = max((stamp for stamp in (track.get('lastVisionUs'), track.get('lastRadarUs'))
+                   if type(stamp) is int and 0 <= stamp <= through), default=None)
+    if vision or (radar and support is None):
+        support = through
+    lost = not (vision or radar or predicted) and support is not None and through - support > coast_us
     radar_coverage = (snapshot.get('coverage') or {}).get('radar') or {}
     reused = (not radar and snapshot.get('snapshotTimeUs') == through
               and radar_coverage.get('rejectionReason') == 'reused_sweep')
@@ -523,18 +550,25 @@ def render_object(event, root, entity_version, phase, alerts, transition, label=
     if not alert and snapshot_alert and snapshot.get('snapshotTimeUs') == through and not transition:
         alert = snapshot_alert
     identity = snapshot.get('identity')
-    if isinstance(identity, dict) and operator_number is not None:
+    # A tracklet ID or the numeric suffix of an entity ID is never a public
+    # number. In a corrected view, do not borrow a merged fragment's label.
+    if operator_number is None and root and root == root_of(event):
+        if (identity or {}).get('canonicalEntityId') == root:
+            label = (identity or {}).get('publicLabel')
+        label = label or track.get('publicLabel')
+    published = phase == 'CONFIRMED' and root is not None and bool(label)
+    if isinstance(identity, dict) and root is not None:
         identity = dict(identity, canonicalEntityId=root, entityVersion=entity_version,
-                        publicLabel=label if operator_number else None)
+                        publicLabel=label if published else None)
+    identity_state = 'CONFIRMED' if published else 'PENDING' if phase == 'CONFIRMED' else 'TENTATIVE'
     return dict(key=key, canonicalEntityId=root, presentationEntityId=root or presentation, root=root, entityVersion=entity_version,
                 trackletId=target_id, trackletIdentity=track.get('trackletIdentity'), legacy=root is None and presentation is None,
                 isLegacy=root is None and presentation is None,
-                label=label or (_default_ship_label(root, target_id) if root else
-                                (snapshot.get('identity') or {}).get('publicLabel') or track.get('publicLabel')
-                                or _default_ship_label(None, target_id)),
-                confirmed=phase == 'CONFIRMED' and root is not None and operator_number != 0,
-                tentative=phase == 'TENTATIVE' or operator_number == 0,
-                status=track.get('status', phase), trackPhase='TENTATIVE' if operator_number == 0 else phase,
+                label=label if published else '身份未确认' if identity_state == 'PENDING' else '待确认',
+                identityState=identity_state, visualState='LOST' if lost else visual_state(event, vision),
+                lastSupportUs=support,
+                confirmed=published, tentative=not published and phase != 'LEGACY',
+                status=track.get('status', phase), trackPhase='TENTATIVE' if identity_state == 'PENDING' else phase,
                 modalityState=track.get('modalityState', 'UNKNOWN'),
                 missed=track.get('missedFrames', 0), measuredBox=box, predictedBox=predicted,
                 associationExplanation=observation.get('associationExplanation') if timestamp(event) == through else None,

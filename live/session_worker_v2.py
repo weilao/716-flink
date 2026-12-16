@@ -69,12 +69,19 @@ def main():
     fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
     instance=owned(); child=None; last_ticket=None; retry=0.; gone=None if instance else time.monotonic(); failures=0
     info='守护就绪'
-    while not (RUN/'pool.stop').exists():
+    while not (RUN/'pool.stop').exists() and read(RUN/'pool.json')['roles'].get(ROLE)==HOST:
         now=time.monotonic()
         if child is not None and child.poll() is not None:child=None
         if instance and birth(instance[0])!=instance[1]:
             instance=None;gone=now;info='旧进程已退出，等待备用机接管'
-        try:policy=rpc('/internal/rejoin',{'detail':info})
+        thermal=''
+        if instance and ROLE.startswith('detector-'):
+            try:
+                marker=read(RUN/'warm-standby'/(ROLE+'-warm.json'))
+                if marker['pid']==instance[0] and birth(instance[0])==instance[1]:
+                    thermal=marker['state']
+            except (OSError, ValueError, KeyError):pass
+        try:policy=rpc('/internal/rejoin',{'detail':info,'warmState':thermal})
         except (OSError,ValueError,http.client.HTTPException):policy={}
         if instance:
             try:

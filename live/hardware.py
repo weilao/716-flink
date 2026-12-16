@@ -11,7 +11,7 @@ from gpu_reserve import RESERVE_CARDS
 VERTICES = {"detector": "In-process camera YOLO11n", "decoder": "In-process vLLM desktop visual evidence"}
 ROLES = {
     "detector-76": "检测节点 .76", "detector-77": "检测节点 .77", "detector-73": "检测节点 .73",
-    "decoder-0": ".189 · RTX 3090 #0", "decoder-2": ".189 · RTX 3090 #2", "decoder-3": ".189 · RTX 3090 #3",
+    **{f"decoder-{i}": f".189 · RTX 3090 #{i}" for i in range(4)},
     **{role: ".189 · RTX A6000 #"+role.split("-")[1] for role in RESERVE_CARDS},
 }
 
@@ -52,8 +52,12 @@ class Placements:
                 status = "unknown"
             elif tm is None:
                 status = "offline" if role in self.seen else "unregistered"
+            elif tasks and job_state in ("FAILED", "CANCELED", "FINISHED", "SUSPENDED"):
+                status = "failed" if any(t["status"] == "FAILED" for t in tasks) else "ended"
             elif any(t["status"] == "RUNNING" for t in tasks):
                 status = "running"
+            elif tasks and (job_state == "RESTARTING" or any(t["status"] in ("FAILED","CANCELING","CANCELED") for t in tasks)):
+                status = "restarting"
             elif tasks:
                 status = "initializing"
             elif tm.get("freeSlots", 0) >= 1:
@@ -61,7 +65,7 @@ class Placements:
             else:
                 status = "occupied"
             gpu = self.gpus.get(role) if time.monotonic()-self.gpu_at < 30 else None
-            if self.gpu_monitor and role in RESERVE_CARDS and status=="unregistered" and gpu:
+            if self.gpu_monitor and lane=="decoder" and status=="unregistered" and gpu:
                 status="admitting" if gpu["eligible"] else "waiting_memory"
             if self.gpu_monitor and lane=="decoder" and status=="standby":
                 if gpu is None:

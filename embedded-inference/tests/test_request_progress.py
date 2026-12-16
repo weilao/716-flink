@@ -635,6 +635,112 @@ class ArenaProgressTest(unittest.TestCase):
                 store.close()
             self.assertEqual(progress.ArenaProgressStore.recover_heads(root)[self.key]['selected'],[1,2,3,4])
 
+    def test_m8_reserve_adopts_the_same_inode_without_claiming_an_epoch(self):
+        cfg = dict(qwenProgressArenaMode="m8", qwenProgressInitialTokenWalBytes=4096)
+        reserve = progress.prepare_token_wal(cfg, self.root)
+        self.assertFalse((self.root / "token-wal").exists())
+        inode = reserve.stat().st_ino
+        store = progress._open_token_store(SimpleNamespace(root=self.root), cfg, reserve)
+        try:
+            self.assertTrue(store.initial_wal_reused)
+            self.assertEqual(os.fstat(store.wal_fd).st_ino, inode)
+            self.assertFalse(reserve.exists())
+            store.commit_tokens([(self.key, self.identity, [10])], {})
+        finally:
+            store.close()
+        self.assertEqual(progress.ArenaProgressStore.recover_heads(store.root)[self.key]["selected"], [10])
+
+    def test_m8_reserve_size_mismatch_falls_back_to_zeroed_wal(self):
+        cfg = dict(qwenProgressArenaMode="m8", qwenProgressInitialTokenWalBytes=4096)
+        reserve = progress.prepare_token_wal(cfg, self.root)
+        store = progress._open_token_store(SimpleNamespace(root=self.root),
+                                          dict(cfg, qwenProgressInitialTokenWalBytes=8192), reserve)
+        try:
+            self.assertFalse(store.initial_wal_reused)
+            self.assertEqual(os.fstat(store.wal_fd).st_size, 8192)
+            self.assertTrue(reserve.exists())
+        finally:
+            store.close()
+
+    def test_m8_next_decode_waits_for_the_configured_lag_boundary(self):
+        decoder = MockDecoder(self.root, 1, 16)
+        seq, = decoder.active.values()
+        seq.selected = list(range(40))
+        seq.max_output = 64
+        pipeline = progress.IndependentProgress.__new__(progress.IndependentProgress)
+        pipeline.decoder = decoder
+        pipeline.m6 = pipeline.m8 = True
+        pipeline.auto_token_lag = False
+        pipeline.max_token_lag = 24
+        pipeline.arena_sync_token_lag = 0
+        pipeline.wait_seconds = 3
+        pipeline._durable_tokens = lambda request: 16
+        calls = []
+        pipeline.token_writer = SimpleNamespace(submit_tokens_batch=lambda items: calls.append(items),
+                                                wait_tokens=lambda targets, timeout: calls.append(targets))
+        pipeline.before_step()
+        self.assertEqual(calls[0][0][2], seq.selected)
+        self.assertEqual(calls[1], {seq.request_id: 17})
+        self.assertEqual(decoder.events[-1][1]["limit"], 24)
+        syncing = Event()
+        syncing.set()
+        pipeline.store = SimpleNamespace(arena_syncing=syncing)
+        pipeline.arena_sync_token_lag = 64
+        calls.clear()
+        pipeline.before_step()
+        self.assertEqual(calls, [])
+        seq.selected = list(range(80))
+        seq.max_output = 96
+        pipeline.before_step()
+        self.assertEqual(calls[1], {seq.request_id: 17})
+        self.assertEqual(decoder.events[-1][1]["limit"], 64)
+        syncing.clear()
+        calls.clear()
+        pipeline.before_step()
+        self.assertEqual(calls[-1], {seq.request_id: 57})
+        self.assertEqual(decoder.events[-1][1]["limit"], 24)
+
+    def test_m8_head_snapshot_replays_only_the_suffix_and_retains_active_progress(self):
+        config = dict(append_arena=True, owned=True, sync_wal=True, wal_bytes=16384, snapshot_interval=2)
+        active = "2" * 64
+        store = progress.ArenaProgressStore(self.root, **config)
+        try:
+            store.commit_tokens([(self.key, self.identity, [1]), (active, self.identity, [3])], {})
+            store.retire([self.key])
+            store.snapshot_heads()
+            store.commit_tokens([(active, self.identity, [3, 4])], {})
+        finally:
+            store.close()
+        second = progress.ArenaProgressStore(self.root, **config)
+        try:
+            self.assertTrue(second.replay_snapshot)
+            self.assertEqual(second.replayed_cuts, 1)
+            self.assertIsNone(second.read(self.key, self.identity))
+            self.assertEqual(second.read(active, self.identity)["selected"], [3, 4])
+            second.commit_tokens([(active, self.identity, [3, 4, 5])], {})
+            second.snapshot_heads()
+        finally:
+            second.close()
+        (self.root / progress.HEAD_INDEX).write_text("{}")
+        fallback = progress.ArenaProgressStore(self.root, **config)
+        try:
+            self.assertFalse(fallback.replay_snapshot)
+            self.assertEqual(fallback.replayed_cuts, 3)
+            self.assertEqual(fallback.read(active, self.identity)["selected"], [3, 4, 5])
+        finally:
+            fallback.close()
+
+    def test_m8_defers_arena_and_metadata_wal_until_first_write(self):
+        store = progress.ArenaProgressStore(self.root, owned=True, wal_bytes=16384, snapshot_interval=256)
+        try:
+            self.assertIsNone(store.wal_fd)
+            self.assertFalse(list(self.root.glob("wal-*")))
+            self.assertFalse(list((self.root / "packs").glob("*.kv")))
+            store.commit_tokens([(self.key, self.identity, [1])], {})
+            self.assertIsNotNone(store.wal_fd)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

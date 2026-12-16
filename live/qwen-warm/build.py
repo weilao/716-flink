@@ -1,10 +1,15 @@
 """Build beside the immutable live release, never edit its shared Python modules."""
 from pathlib import Path
+import argparse
 import json
 import os
 import shutil
 import subprocess
 import zipfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--runtime-only", action="store_true", help="refresh only the resident Python module")
+options = parser.parse_args()
 
 here = Path(__file__).resolve().parent
 root = here.parent
@@ -23,16 +28,38 @@ if "    def bind_request_runtime(self, config):" not in source:
     source = source.replace(anchor, anchor.replace("config):", "config, standby=False):"))
     bind = "\n".join(line[4:] for line in bind.splitlines())
     source = source.replace("    def _owned(self):", "    def bind_request_runtime(self, config):\n        self._owned()\n        self.config = config\n"+bind+"\n\n    def _owned(self):", 1)
-(here/"warm_vllm_runtime.py").write_text(source)
+anchor = "    def bind_request_runtime(self, config):"
+if anchor in source:
+    start = source.index(anchor)
+    end = source.index("\n    def ", start + len(anchor))
+    bind = source[start:end].replace(anchor, "    def bind_request_runtime(self, config, prepared_token_wal=None):")
+    bind = bind.replace("IndependentProgress(self)", "IndependentProgress(self, prepared_token_wal)")
+    source = source[:start] + bind + source[end:]
+# Apply the device-local KV budget when building from a previously pinned release.
+if "FLINK_DECODER_KV_CACHE_BYTES" not in source:
+    anchor = "        args = EngineArgs(model=model, tokenizer=model, dtype=dtype, trust_remote_code=False,"
+    assert source.count(anchor) == 1
+    source = source.replace(anchor, '        kv_cache_bytes = os.environ.get("FLINK_DECODER_KV_CACHE_BYTES")\n' + anchor)
+    anchor = '                          gpu_memory_utilization=float(config.get("vllmGpuMemoryUtilization", 0.9)),'
+    assert source.count(anchor) == 1
+    source = source.replace(anchor, anchor + "\n                          kv_cache_memory_bytes=int(kv_cache_bytes) if kv_cache_bytes else None,")
+runtime = here/"warm_vllm_runtime.py"
+compile(source, str(runtime), "exec")
+staged = runtime.with_suffix(".next")
+staged.write_text(source)
+staged.replace(runtime)
+if options.runtime_only:
+    raise SystemExit(0)
 trial = here/"trial-modules"
 trial.mkdir(exist_ok=True)
 for p in (root/"job").iterdir():
     if p.name in ("__pycache__", "marine_vllm.py"): continue
     target = trial/p.name
     if not target.exists(): target.symlink_to(p.resolve())
-anchor = "                self.progress.after_step()"
+anchor = "                self.progress.after_step("
 assert source.count(anchor) == 1
-(trial/"marine_vllm.py").write_text(source.replace(anchor, anchor+"\n                from trial_boundary import observe\n                observe(self)"))
+end = source.index("\n", source.index(anchor))
+(trial/"marine_vllm.py").write_text(source[:end]+"\n                from trial_boundary import observe\n                observe(self)"+source[end:])
 if not (trial/"trial_boundary.py").exists(): (trial/"trial_boundary.py").symlink_to(here/"trial_boundary.py")
 classes = here/"classes"
 classes.mkdir(exist_ok=True)

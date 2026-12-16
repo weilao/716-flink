@@ -102,6 +102,8 @@ final class FusionEngine implements Serializable {
     private static final double MAX_RADIAL_SPEED = ConstantVelocityKalmanFilter.MAX_RADIAL_SPEED;
 
     private record RelinkCandidate(String id, long version, long proposedAtUs) implements Serializable {}
+    /** A measured hull briefly isolated at one edge of a larger, merged detection. */
+    private record HullEdge(long timeUs, boolean right, double width, double height) implements Serializable {}
 
     private static final class Track implements Serializable {
         private static final long serialVersionUID = 3231454847389329595L;
@@ -114,7 +116,8 @@ final class FusionEngine implements Serializable {
         String dormantCandidate;
         RelinkHypothesis hypothesis;
         Long firstRadarUs;
-        Double firstRange, firstRate;
+        Double firstRange, firstRate, firstBearingDeg;
+        Long projectedRadarUs;
         boolean competitionAtBirth;
         Long lastConflictRelinkUs;
 
@@ -142,9 +145,24 @@ final class FusionEngine implements Serializable {
         Long lastRadarSweepTime;
 
         final Map<String, RelinkCandidate> candidates = new LinkedHashMap<>();
+        // Birth-time alternatives survive review expiry, graph refresh and retirement
+        // of the old projection. Store fragment IDs, not stale canonical labels.
+        private Set<String> identityWitnesses;
+        // A single sweep may split one hull between a coasting projection and a new
+        // measured box. Keep the no-merge constraint, but wait for corroboration
+        // before treating such a split as proof of a second public identity.
+        private Map<String,Long> unconfirmedRadarSplits;
 
         private ArrayDeque<ImageMotion.Sample> imageSamples;
+        // The motion window rolls after one second, before a review necessarily
+        // completes. Never substitute zero camera motion for the lost birth sample.
+        private final ImageMotion.Sample birthImage;
+        private HullEdge splitEdge;
         private ArrayDeque<EvidenceRingBuffer.Evidence> measuredKeyframes;
+        // The review gallery deliberately skips nearby frames. Motion verification
+        // must use the picture belonging to lastBox, even during a sampling burst.
+        private String lastMeasuredRef;
+        private long lastMeasuredUs;
         private ArrayDeque<EvidenceRingBuffer.Evidence> spacedKeyframes;
         private ArrayList<EvidenceRingBuffer.Evidence> representativeKeyframes;
         final DetectionBox birthBox;
@@ -153,7 +171,15 @@ final class FusionEngine implements Serializable {
         Long previousDetectionUs;
         long lastRelinkReviewEpoch = Long.MIN_VALUE;
         long lastRelinkReviewUs = Long.MIN_VALUE;
+        long lastRelinkGeneration = Long.MIN_VALUE;
+        long settledRelinkUs = Long.MIN_VALUE;
         int relinkSamplesSubmitted;
+        // Only a completed local comparison can prime the next measured sample.
+        // Kept in the checkpointed track, never in a process-wide model cache.
+        private LocalMiss localMiss;
+        long lastIdentityComparisonUs = Long.MIN_VALUE;
+        // Derived from immutable media. Rebuild on demand after a checkpoint restore.
+        transient LiveHullAppearance.Views returnViews;
         double edgeExitScore, egoMotionScore, radarContinuityScore, formationScore;
         boolean pendingRiskAlias;
 
@@ -178,10 +204,17 @@ final class FusionEngine implements Serializable {
 
             birthBox = lastBox = box;
             recordImage(timeUs, box, egoOffsetX, egoOffsetY);
+            birthImage = imageSamples.getFirst();
 
         }
 
         void recordImage(long time, DetectionBox box) { recordImage(time, box, 0, 0); }
+
+        double[] offsetAt(long time) {
+            if (birthImage != null && time == birthImage.time())
+                return new double[]{birthImage.egoOffsetX(), birthImage.egoOffsetY()};
+            return ImageMotion.egoOffsetAt(imageSamples, time);
+        }
 
         void recordImage(long time, DetectionBox box, double egoOffsetX, double egoOffsetY) {
             if (imageSamples == null) imageSamples = new ArrayDeque<>();
@@ -194,6 +227,8 @@ final class FusionEngine implements Serializable {
         void rememberMeasuredKeyframe(EvidenceRingBuffer.Evidence evidence, int frameWidth, int frameHeight) {
             if (measuredKeyframes == null) measuredKeyframes = new ArrayDeque<>();
             long time = evidence.track().eventTimeUs();
+            lastMeasuredRef = evidence.frameRef();
+            lastMeasuredUs = time;
             if (!measuredKeyframes.isEmpty()
                     && time - measuredKeyframes.getLast().track().eventTimeUs() < 100_000) return;
             measuredKeyframes.addLast(evidence);
@@ -247,9 +282,279 @@ final class FusionEngine implements Serializable {
     private final RadarBackgroundModel radarBackground = new RadarBackgroundModel();
     private final RadarFootprintAssociation radarFootprints = new RadarFootprintAssociation();
     private long commitSequence;
+    private static final com.fasterxml.jackson.databind.ObjectMapper AUTHORITY_JSON =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+    // Only the applied prefix belongs in Flink state. Re-read the committed tail
+    // from Kafka on every takeover, after fencing the previous transaction owner.
+    private JsonNode lastAuthorityIdentity;
+    private String authorityBlocked;
+    private transient boolean replayingAuthority, conflictReported;
+    private transient java.util.NavigableMap<Long,JsonNode> authority;
+    private transient RevisionCommand lastAuthorityCommand;
+    private transient JsonNode lastAuthorityBirths;
+    private transient List<RevisionReceipt> recoveredReceipts;
+
+    private static JsonNode identityOf(JsonNode event) {
+        var identity = AUTHORITY_JSON.createObjectNode();
+        identity.set("identityChange",event.path("identityChange"));
+        var receipt=event.path("revisionReceipt");
+        for (String key : List.of("scenarioId","runId","clipId","targetId","commandId","revisionId",
+                "eventTimeUs","status","rollbackOf","beforeVersions","afterVersions"))
+            identity.set(key,receipt.path(key));
+        var aliases=identity.putArray("riskAliases");
+        for (var risk : event.path("commit").path("riskAliases")) {
+            var alias=aliases.addObject();
+            for (String key : List.of("riskEpisodeId","targetId","canonicalEntityId","eventTimeUs",
+                    "version","transition","reason")) alias.set(key,risk.get(key));
+        }
+        return identity;
+    }
+
+    private JsonNode authorityBindings(RevisionCommand command) {
+        var ids = new TreeSet<String>();
+        ids.add(command.targetId());
+        if (command.candidateTrackId()!=null) ids.add(command.candidateTrackId());
+        if (command.canonicalTrackId()!=null) ids.add(command.canonicalTrackId());
+        if (command.scope()!=null) {
+            ids.addAll(command.scope().trackletIds());
+            ids.addAll(command.scope().canonicalEntityIds());
+        }
+        for (String key : List.of("survivorEntityId","sourceEntityId","trackletId","survivorId","sourceId")) {
+            if (command.payload()!=null && command.payload().hasNonNull(key)) ids.add(command.payload().get(key).asText());
+        }
+        // A MERGE may name one track and two roots. Prove both sides even when
+        // replay assigned the same numeric IDs to completely different hulls.
+        for (String id : List.copyOf(ids)) {
+            var entity=entities.entity(id);
+            if (entity!=null) ids.addAll(entity.members().keySet());
+        }
+        var result=AUTHORITY_JSON.createObjectNode();
+        for (var id : ids) {
+            var track=entities.tracklet(id);
+            if (track!=null) result.putObject(id).put("born",track.firstUs())
+                    .put("entity",entities.resolve(id)).put("number",entities.operatorNumber(id));
+        }
+        return result;
+    }
+
+    JsonNode authorityPayload(SlowSinkEvent update) throws java.io.IOException {
+        if (lastAuthorityCommand==null || update.commit().sequence()!=commitSequence
+                || !lastAuthorityCommand.commandId().equals(update.revisionReceipt().commandId()))
+            throw new java.io.IOException("Missing structural command at commit "+commitSequence);
+        com.fasterxml.jackson.databind.node.ObjectNode row=AUTHORITY_JSON.valueToTree(update);
+        // Store command as JSON text to keep the wire timing-field translator
+        // from rewriting evidence keys, dates, or nested command payloads.
+        row.putObject("replay").put("format",1).put("frameTimeUs",latestFrameTimeUs)
+                .put("command",AUTHORITY_JSON.writeValueAsString(lastAuthorityCommand))
+                .set("bindings",lastAuthorityBirths);
+        lastAuthorityIdentity=identityOf(AUTHORITY_JSON.readTree(row.toString()));
+        return row;
+    }
+
+    void attachAuthority(java.util.NavigableMap<Long,JsonNode> records) throws Exception {
+        attachAuthority(records,null);
+    }
+
+    void attachAuthority(java.util.NavigableMap<Long,JsonNode> records, String invalidJournal) throws Exception {
+        authority=records;
+        if (invalidJournal!=null) {
+            authorityConflict(invalidJournal,nextAuthority(),lastAuthorityIdentity);
+            return;
+        }
+        var checkpoint=records.get(commitSequence);
+        if (commitSequence>0 && (checkpoint==null || lastAuthorityIdentity!=null
+                && !lastAuthorityIdentity.equals(identityOf(checkpoint)))) {
+            authorityConflict("checkpoint_prefix_mismatch",checkpoint,lastAuthorityIdentity);
+            return;
+        }
+        reconcileAuthority();
+    }
+
+    private JsonNode nextAuthority() {
+        return authority==null ? null : authority.get(commitSequence+1);
+    }
+
+    boolean pendingAuthority() { return authorityBlocked==null && nextAuthority()!=null; }
+    boolean replayingClip() {
+        return pendingAuthority() && clipId.equals(nextAuthority().path("revisionReceipt").path("clipId").asText());
+    }
+    List<RevisionReceipt> drainRecoveredReceipts() {
+        if (recoveredReceipts==null) return List.of();
+        var result=recoveredReceipts;
+        recoveredReceipts=null;
+        return result;
+    }
+    boolean authorityQuarantined() { return authorityBlocked!=null; }
+    long appliedSequence() { return commitSequence; }
+
+    private void authorityConflict(String reason, JsonNode committed, JsonNode local) {
+        authorityBlocked=reason;
+        var detail=AUTHORITY_JSON.createObjectNode().put("run",runId).put("clip",clipId)
+                .put("appliedSequence",commitSequence).put("frameTimeUs",latestFrameTimeUs).put("reason",reason);
+        if (committed!=null) {
+            detail.put("sequence",committed.path("commit").path("sequence").asLong());
+            detail.set("committed",identityOf(committed));
+            detail.set("expectedBindings",committed.path("replay").path("bindings"));
+        }
+        detail.set("local",local);
+        if (local!=null && committed!=null) {
+            var expected=reason.equals("tracklet_binding_mismatch")?detail.path("expectedBindings"):detail.path("committed");
+            var fields=new TreeSet<String>();
+            expected.fieldNames().forEachRemaining(fields::add);
+            local.fieldNames().forEachRemaining(fields::add);
+            fields.removeIf(k -> Objects.equals(expected.get(k),local.get(k)));
+            detail.set("differentFields",AUTHORITY_JSON.valueToTree(fields));
+        }
+        System.err.println("live_authority_quarantine "+detail);
+    }
+
+    private static final class Probe implements Outputs {
+        SlowSinkEvent commit;
+        public void urgent(FastSinkEvent e) {}
+        public void anomaly(AnomalyEvent e) {}
+        public void tracks(FrameTracks e) {}
+        public void update(SlowSinkEvent e) {
+            if (e.commit()!=null) commit=e;
+        }
+    }
+
+    // Clone only our own in-memory checkpointable state. Kafka contains JSON
+    // commands, never a Java object stream. A failed probe cannot leak a merge.
+    private FusionEngine authorityProbe() throws Exception {
+        var bytes=new java.io.ByteArrayOutputStream();
+        try (var out=new java.io.ObjectOutputStream(bytes)) { out.writeObject(this); }
+        try (var in=new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            return (FusionEngine)in.readObject();
+        }
+    }
+
+    private JsonNode applyRecorded(RevisionCommand command) throws Exception {
+        var probe=new Probe();
+        String id=revisionKey(command);
+        replayingAuthority=true;
+        try {
+            var receipt=executeRevision(command,id,probe);
+            if (probe.commit==null) return AUTHORITY_JSON.valueToTree(receipt);
+            return identityOf(AUTHORITY_JSON.readTree(AUTHORITY_JSON.writeValueAsBytes(probe.commit)));
+        } finally { replayingAuthority=false; }
+    }
+
+    private void reconcileAuthority() throws Exception {
+        while (pendingAuthority()) {
+            var saved=nextAuthority();
+            var proof=saved.path("replay");
+            if (proof.path("format").asInt()!=1 || !proof.path("frameTimeUs").isIntegralNumber()) {
+                authorityConflict("missing_replay_boundary",saved,null);
+                return;
+            }
+            long boundary=proof.get("frameTimeUs").asLong();
+            if (!clipId.equals(saved.path("revisionReceipt").path("clipId").asText())
+                    || latestFrameTimeUs<boundary) return;
+            RevisionCommand command;
+            try {
+                command=AUTHORITY_JSON.readValue(proof.required("command").asText(),RevisionCommand.class);
+            } catch (java.io.IOException | IllegalArgumentException invalid) {
+                authorityConflict("invalid_replay_command",saved,null);
+                return;
+            }
+            if (!validRevisionCommand(command) || command.targetId()==null || !isStructuralRevision(command)
+                    || saved.path("commit").path("sequence").asLong()!=commitSequence+1
+                    || ledger.conflicts(revisionKey(command),command)) {
+                authorityConflict("command_scope_or_version",saved,AUTHORITY_JSON.valueToTree(command));
+                return;
+            }
+            JsonNode bindings;
+            RevisionReceipt receipt;
+            try {
+                bindings=AUTHORITY_JSON.readTree(authorityBindings(command).toString());
+                receipt=AUTHORITY_JSON.treeToValue(saved.required("revisionReceipt"),RevisionReceipt.class);
+            } catch (java.io.IOException | RuntimeException invalid) {
+                authorityConflict("invalid_replay_evidence",saved,AUTHORITY_JSON.valueToTree(command));
+                return;
+            }
+            if (bindings.isEmpty() || !bindings.equals(proof.path("bindings"))) {
+                authorityConflict("tracklet_binding_mismatch",saved,bindings);
+                return;
+            }
+            var expected=identityOf(saved);
+            var sandbox=authorityProbe();
+            JsonNode candidate;
+            try {
+                candidate=sandbox.applyRecorded(command);
+            } catch (RuntimeException invalid) {
+                authorityConflict("replay_validation_failed",saved,AUTHORITY_JSON.createObjectNode()
+                        .put("exception",invalid.getClass().getName()).put("message",invalid.getMessage()));
+                return;
+            }
+            if (!expected.equals(candidate) || sandbox.commitSequence!=commitSequence+1) {
+                authorityConflict("replayed_commit_mismatch",saved,candidate);
+                return;
+            }
+            // One Flink mailbox invocation, no external calls between probe and apply.
+            if (!expected.equals(applyRecorded(command)))
+                throw new IllegalStateException("Non-deterministic authority replay");
+            lastAuthorityIdentity=expected;
+            ledger.enrich(revisionKey(command),receipt);
+            if (recoveredReceipts==null) recoveredReceipts=new ArrayList<>();
+            recoveredReceipts.add(receipt);
+            System.out.println("live_authority_replayed run="+runId+" sequence="+commitSequence+
+                    " boundary="+boundary+" appliedAt="+latestFrameTimeUs);
+        }
+    }
     private long lastRiskSweepUs = Long.MIN_VALUE;
     private long frameCadenceUs;
+    // The camera clock also ticks on planned coasts. Only actual detector passes
+    // (including empty results) tell us how far apart measurements can be.
+    private long detectionCadenceUs;
+    private Long lastDetectorUs;
     private long lastCameraFrameIndex = Long.MIN_VALUE;
+    private long lastCameraTimeUs = Long.MIN_VALUE;
+    private static final long MOTION_MAX_US = 500_000;
+    // Detector A and detector B each estimate motion from their own last
+    // successful observation. Keep only measured anchors in this clip.
+    private Map<Long,Long> parallelMotionTimes;
+    void enableParallelMotion() {
+        if (parallelMotionTimes==null) parallelMotionTimes=new LinkedHashMap<>();
+    }
+    private static final long TAKEOVER_US = 3_000_000;
+    // Snapshot only pre-failure numbered fragments. New vessels must never acquire
+    // priority by being born during replay. Null also covers older checkpoints.
+    private Map<String,Integer> recovering;
+    private long recoveryUntilUs;
+    private boolean recoveryPending;
+
+    void beginDetectorRecovery() {
+        if (!config.liveIdentityTracking) return;
+        recovering = new LinkedHashMap<>();
+        for (var tracks : List.of(live, retired)) {
+            for (var t : tracks.values()) {
+                if (phase(t) != TrackPhase.SUPPRESSED && entities.operatorNumber(t.id) > 0
+                        && latestFrameTimeUs - t.lastDetectionUs < config.maxOcclusionGapUs)
+                    recovering.put(t.id, 0);
+            }
+        }
+        recoveryPending = !recovering.isEmpty();
+        recoveryUntilUs = 0;
+    }
+
+    private void advanceRecovery(long time, boolean measured) {
+        if (recovering == null) return;
+        if (recoveryPending && measured) {
+            recoveryPending = false;
+            recoveryUntilUs = time + TAKEOVER_US;
+        }
+        if (!recoveryPending && time >= recoveryUntilUs) recovering = null;
+    }
+
+    boolean protecting(String trackId, long time) {
+        return recovering != null && !recoveryPending && time < recoveryUntilUs && recovering.containsKey(trackId);
+    }
+
+    private void observeRecovery(Track track, long time, boolean positive) {
+        if (!protecting(track.id, time)) return;
+        if (!positive) recovering.put(track.id, 0);
+        else if (recovering.merge(track.id, 1, Integer::sum) >= 3) recovering.remove(track.id);
+    }
     private double cumulativeEgoOffsetX, cumulativeEgoOffsetY;
     private double currentEgoDx, currentEgoDy, currentEgoConfidence;
     private int imageWidthPx, imageHeightPx;
@@ -264,6 +569,9 @@ final class FusionEngine implements Serializable {
                                CloseRangeAlertStateMachine risk) implements Serializable {}
     private final Map<String, ModalityAssessment> assessments = new LinkedHashMap<>();
     private final Map<String, AssessmentEdit> assessmentHistory = new LinkedHashMap<>();
+    // Event-time throttles belong to the canonical entity, not the short-lived tracklet.
+    private final Map<String, Long> lastVisualInspection = new LinkedHashMap<>();
+    private static final long INSPECTION_COOLDOWN_US = 12_000_000;
     private final Set<String> rolledBackAssessments = new LinkedHashSet<>();
     private final TreeMap<Long, RawSweep> rawSweeps = new TreeMap<>();
     private final Set<String> changedDependencies = new LinkedHashSet<>();
@@ -328,12 +636,18 @@ final class FusionEngine implements Serializable {
         entities = previous == null ? new EntityRegistry(scenarioId, runId, config.imageGalleryMaxEntries) : previous.entities;
         ledger = previous == null ? new RevisionLedger(config.pendingResolutionCapacity) : previous.ledger;
         if (previous != null) {
-            suppressions.putAll(previous.suppressions);
-            assessments.putAll(previous.assessments);
-            assessmentHistory.putAll(previous.assessmentHistory);
-            rolledBackAssessments.addAll(previous.rolledBackAssessments);
+            // Commit sequence is scoped to the run, just like the entity registry.
+            commitSequence = previous.commitSequence;
+            authorityBlocked = previous.authorityBlocked;
+            lastAuthorityIdentity = previous.lastAuthorityIdentity;
+            if (!config.liveClipBoundaries) {
+                suppressions.putAll(previous.suppressions);
+                assessments.putAll(previous.assessments);
+                assessmentHistory.putAll(previous.assessmentHistory);
+                rolledBackAssessments.addAll(previous.rolledBackAssessments);
+            }
             changedDependencies.addAll(previous.changedDependencies);
-            boolean continuous = startUs >= previous.latestFrameTimeUs
+            boolean continuous = !config.liveClipBoundaries && startUs >= previous.latestFrameTimeUs
                     && startUs - previous.latestFrameTimeUs <= config.maxOcclusionGapUs;
             if (continuous) {
                 live.putAll(previous.live);
@@ -368,6 +682,8 @@ final class FusionEngine implements Serializable {
     }
 
     void mergeRunHistory(FusionEngine other) {
+        if (other.commitSequence > commitSequence) lastAuthorityIdentity = other.lastAuthorityIdentity;
+        if (authorityBlocked == null) authorityBlocked = other.authorityBlocked;
         commitSequence = Math.max(commitSequence, other.commitSequence);
         entities.mergeCheckpoint(other.entities);
         ledger.mergeCheckpoint(other.ledger);
@@ -418,13 +734,29 @@ final class FusionEngine implements Serializable {
     Map<String, Long> reviewCandidatesFor(String target) {
         var versions = new TreeMap<String, Long>();
         var current = tracked(target);
-        if (current != null && current.hypothesis != null && !current.hypothesis.terminal()) {
+        // Evidence can be read after a decision. Eligibility is checked separately
+        // at capture, dispatch and commit, never by silently dropping the old owner.
+        if (current != null && current.hypothesis != null) {
             for (String id : current.hypothesis.candidates) {
                 var candidate = tracked(id);
                 if (candidate != null) versions.put(id, candidate.revision);
             }
         }
         return current == null || current.hypothesis == null ? candidatesFor(target) : versions;
+    }
+
+    // A crop may predate a merge. Its pixels are still evidence, but its old
+    // owner/version cannot be used to authorize a new change. Freeze current
+    // bindings only here, never rebase an answer when it comes back.
+    Map<String,Long> relinkEntityVersions(String target, Set<String> candidates) {
+        var subjects = new LinkedHashSet<>(candidates);
+        subjects.add(target);
+        var versions = new TreeMap<String,Long>();
+        for (String id : subjects) {
+            String owner = entities.resolve(id);
+            if (owner != null) versions.put(owner, Objects.requireNonNull(entities.version(owner)));
+        }
+        return versions;
     }
 
     List<EvidenceRingBuffer.Evidence> relinkHistory(List<EvidenceRingBuffer.Evidence> history, String target,
@@ -482,7 +814,7 @@ final class FusionEngine implements Serializable {
             boolean plausible = proposal != null && proposal.proposedAtUs() <= input.anomaly().eventTimeUs();
             boolean radarBridge = hasRadarBridge(old, current);
             double[] oldEgo = ImageMotion.egoOffsetAt(old.imageSamples, old.lastDetectionUs);
-            double[] currentEgo = ImageMotion.egoOffsetAt(current.imageSamples, input.anomaly().eventTimeUs());
+            double[] currentEgo = current.offsetAt(input.anomaly().eventTimeUs());
             boolean edgeConflict = edgeReturnContradiction(old, current, born);
             residuals.add(new EvidenceBundle.Physics(id, !h.terminal() && (plausible || radarBridge)
                     && !contradictoryRadar && !forbidden && !edgeConflict,
@@ -495,13 +827,20 @@ final class FusionEngine implements Serializable {
         }
         var component = reviewComponent(current, h);
         String key = component.isEmpty() ? Objects.toString(input.anomaly().targetId(), "clip") : component.first();
-        if (h != null) {
-            var roots = h.candidates.stream().map(entities::resolve).filter(Objects::nonNull).collect(java.util.stream.Collectors.toSet());
-            retired.values().stream().filter(prior -> roots.contains(entities.resolve(prior.id)))
-                    .map(prior -> prior.id).forEach(component::add);
-        }
         return EvidenceBundle.capture(input, asOfUs, hypothesis, key, residuals, versions,
-                advisoryTopology(component), imageWidthPx, imageHeightPx);
+                reviewTopology(component, h), imageWidthPx, imageHeightPx);
+    }
+
+    // Historical crops from earlier fragments of the candidate belong to the
+    // identity proof, but must not change the active conflict component's key.
+    private Map<String, EvidenceBundle.AdvisoryMember> reviewTopology(Set<String> component, RelinkHypothesis h) {
+        if (h == null) return advisoryTopology(component);
+        var ids = new TreeSet<>(component);
+        var roots = h.candidates.stream().map(entities::resolve).filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var prior : retired.values())
+            if (roots.contains(entities.resolve(prior.id))) ids.add(prior.id);
+        return advisoryTopology(ids);
     }
 
     private TreeSet<String> reviewComponent(Track current, RelinkHypothesis h) {
@@ -550,7 +889,27 @@ final class FusionEngine implements Serializable {
         var h = hypothesisId == null ? null : track.hypothesis;
         if (hypothesisId != null && (h == null || h.terminal() || !hypothesisId.equals(h.id))) return false;
         // Ordinary measurement revisions never change the advisory topology or identity binding.
-        return expected.equals(advisoryTopology(reviewComponent(track, h)));
+        return expected.equals(reviewTopology(reviewComponent(track, h), h));
+    }
+
+    private record LocalMiss(long observedUs, Map<String,EvidenceBundle.AdvisoryMember> topology)
+            implements java.io.Serializable {}
+
+    void localComparisonFinished(EvidenceBundle bundle, boolean unresolved) {
+        if (!config.liveIdentityTracking || bundle == null || bundle.hypothesis() == null) return;
+        var t = live.get(bundle.targetId());
+        if (t == null || t.localMiss != null && bundle.observedAtUs() <= t.localMiss.observedUs()) return;
+        t.localMiss = unresolved ? new LocalMiss(bundle.observedAtUs(), bundle.advisoryTopology()) : null;
+    }
+
+    Long previousLocalMiss(EvidenceBundle next) {
+        if (!config.liveIdentityTracking || next == null || next.hypothesis() == null) return null;
+        var t = live.get(next.targetId());
+        var miss = t == null ? null : t.localMiss;
+        if (miss == null || !miss.topology().equals(next.advisoryTopology())
+                || next.observedAtUs() <= miss.observedUs()) return null;
+        return next.crops().stream().anyMatch(c -> next.targetId().equals(c.targetId())
+                && c.eventTimeUs() > miss.observedUs()) ? miss.observedUs() : null;
     }
 
     private static double boxArea(DetectionBox box) {
@@ -652,12 +1011,15 @@ final class FusionEngine implements Serializable {
                                 Outputs outputs) throws Exception {
         latestArrivalUs = Math.max(latestArrivalUs, emittedAtUs);
         process(processingClock ? aligner.finish(emittedAtUs, arrivalClockUs) : aligner.finish(emittedAtUs), outputs);
+        if (pendingAuthority() && clipId.equals(nextAuthority().path("revisionReceipt").path("clipId").asText()))
+            authorityConflict("missing_frame_at_clip_end",nextAuthority(),null);
         for (Track track : List.copyOf(live.values())) {
             var h = track.hypothesis;
             if (h == null || h.terminal() || h.candidates.isEmpty() || phase(track) != TrackPhase.CONFIRMED
                     || track.relinkSamplesSubmitted >= 3 || track.lastRelinkReviewUs == Long.MIN_VALUE
                     || latestFrameTimeUs >= h.validUntil || track.lastDetectionUs != latestFrameTimeUs
-                    || latestFrameTimeUs - track.lastRelinkReviewUs < 120_000) continue;
+                    || latestFrameTimeUs - track.lastRelinkReviewUs < 120_000
+                    || reviewInFlight(track, latestFrameTimeUs)) continue;
             submitRelinkReview(track, latestFrameTimeUs, track.lastRadarSweepTime, "final_measured_samples", outputs);
         }
         for (Track track : live.values()) closeHypothesis(track, Math.max(latestFrameTimeUs, emittedAtUs), outputs);
@@ -691,6 +1053,10 @@ final class FusionEngine implements Serializable {
         };
         for (var frame : frames) {
             processFrame(frame, clusterer, frameOutputs);
+            // Historical anchors update association and the evidence ring. Do not manufacture
+            // a queue of missing-radar reviews while replaying already expired camera frames.
+            if (isLiveBridge(frame))
+                anomalies.removeIf(event -> event.type() == AnomalyEvent.Type.MISSING_EVIDENCE);
             for (var event : anomalies) {
                 var track = live.get(event.targetId());
                 var currentGate = track == null ? null : track.gates.peekLast();
@@ -705,16 +1071,31 @@ final class FusionEngine implements Serializable {
 
     }
 
-    private void updateCameraMotion(CameraMotionEstimate estimate, long frameIndex, boolean sampled) {
+    private void updateCameraMotion(CameraMotionEstimate estimate, long frameIndex, long time, boolean sampled) {
         currentEgoDx = currentEgoDy = currentEgoConfidence = 0;
+        // The measured pair can straddle a checkpoint or several coasts. A
+        // skipped frame is neither a mask reference nor a second translation.
+        if (sampled && lastCameraFrameIndex != Long.MIN_VALUE
+                && (frameIndex <= lastCameraFrameIndex || time <= lastCameraTimeUs)) return;
+        boolean parallel=sampled && parallelMotionTimes!=null;
+        long reference=lastCameraTimeUs;
+        if (parallel) {
+            parallelMotionTimes.values().removeIf(t->time-t>MOTION_MAX_US);
+            if (estimate!=null) reference=parallelMotionTimes.getOrDefault((long)estimate.previousFrameIndex(),Long.MIN_VALUE);
+        }
         if (estimate != null && estimate.usable()
-                && (sampled ? frameIndex > estimate.previousFrameIndex() && frameIndex - estimate.previousFrameIndex() <= 4
+                && (sampled ? lastCameraFrameIndex != Long.MIN_VALUE && reference != Long.MIN_VALUE
+                            && time>reference && time-reference<=MOTION_MAX_US
+                            && estimate.inlierFraction() >= .35 && estimate.residualPx() <= 12
                             : estimate.previousFrameIndex() == frameIndex - 1)
-                && (lastCameraFrameIndex == Long.MIN_VALUE || estimate.previousFrameIndex() == lastCameraFrameIndex)
+                && (parallel || lastCameraFrameIndex == Long.MIN_VALUE || estimate.previousFrameIndex() == lastCameraFrameIndex)
                 && estimate.confidence() >= config.cameraMotionMinConfidence
                 && Math.hypot(estimate.dxPx(), estimate.dyPx()) <= config.cameraMotionMaxShiftPxPerFrame) {
-            currentEgoDx = estimate.dxPx();
-            currentEgoDy = estimate.dyPx();
+            // Approximate constant camera velocity across this short pair. Apply
+            // only the new interval, not the part overlapping the other worker.
+            double fraction=parallel ? (time-lastCameraTimeUs)/(double)(time-reference) : 1;
+            currentEgoDx = estimate.dxPx()*fraction;
+            currentEgoDy = estimate.dyPx()*fraction;
             currentEgoConfidence = estimate.confidence();
             imageWidthPx = estimate.imageWidth();
             imageHeightPx = estimate.imageHeight();
@@ -722,14 +1103,23 @@ final class FusionEngine implements Serializable {
             cumulativeEgoOffsetY += currentEgoDy;
         }
         lastCameraFrameIndex = frameIndex;
+        lastCameraTimeUs = time;
+        if (parallel) parallelMotionTimes.put(frameIndex,time);
     }
 
-    private void predictTrack(Track track, long time) {
+    private void predictTrack(Track track, long time, boolean skipped) {
         double dt = Math.max(0, (time - track.filter.timeUs()) / 1_000_000.0);
         boolean jointRadar = config.usesJointRadarAssociation();
         boolean coasting = jointRadar || track.missed > 0;
-        if (jointRadar || track.missed == 1) blendReliableImageVelocity(track, time);
+        if ((jointRadar || track.missed == 1) && !(config.liveIdentityTracking && skipped))
+            blendReliableImageVelocity(track, time);
         double damping = coasting ? Math.pow(config.coastVelocityDampingPerSecond, dt) : 1;
+        if (config.liveIdentityTracking && (skipped || track.missed > 0)) {
+            // Do not integrate box-height jitter or a noisy projected return as vertical vessel motion.
+            if (track.missed >= 2) damping = Math.min(damping, Math.pow(.35, dt));
+            track.filter.blendImageVelocity(track.filter.velocityX(),
+                    track.missed >= 2 ? 0 : track.filter.velocityY() * Math.exp(-dt * 25), 1);
+        }
         track.filter.predict(time, currentEgoDx, currentEgoDy, currentEgoConfidence, damping);
         double motion = Math.hypot(currentEgoDx, currentEgoDy) / config.cameraMotionMaxShiftPxPerFrame;
         track.egoMotionScore = Math.max(track.egoMotionScore * Math.exp(-dt),
@@ -743,18 +1133,35 @@ final class FusionEngine implements Serializable {
             track.filter.blendImageVelocity(velocity.x(), velocity.y(), Math.min(.85, .75 * velocity.confidence()));
     }
 
+    private static boolean isLiveBridge(TemporalAligner.PairedFrame paired) {
+        return paired.detection() != null && "live-bridge-onnx".equals(paired.detection().backend());
+    }
+
     private void processFrame(TemporalAligner.PairedFrame paired, RadarBoxClusterer clusterer, Outputs outputs) throws Exception {
 
         var frame = paired.frame();
 
         long time = frame.eventTimeUs();
 
-        boolean plannedCoast = paired.detection() != null && "live-coast".equals(paired.detection().backend());
-        if (plannedCoast) {
+        String detectionStatus = paired.detection() == null ? "missing" : paired.detection().status();
+        boolean plannedCoast = paired.detection() != null && ("live-coast".equals(paired.detection().backend())
+                || config.liveIdentityTracking && "skipped".equals(detectionStatus));
+        boolean visionAvailable = "ok".equals(detectionStatus) || "cached".equals(detectionStatus);
+        if (config.liveIdentityTracking && visionAvailable && !plannedCoast) {
+            if (lastDetectorUs != null && time > lastDetectorUs) {
+                long interval = time - lastDetectorUs;
+                detectionCadenceUs = interval <= MOTION_MAX_US ? interval : 0;
+            }
+            lastDetectorUs = time;
+        }
+        boolean sampled = isLiveBridge(paired) || (paired.detection() != null
+                && "live-sampled-onnx".equals(paired.detection().backend()));
+        advanceRecovery(time, !plannedCoast && visionAvailable);
+        if (plannedCoast || !visionAvailable && (sampled || config.liveIdentityTracking)) {
             currentEgoDx = currentEgoDy = currentEgoConfidence = 0;
         } else {
             updateCameraMotion(paired.detection() == null ? null : paired.detection().cameraMotion(),
-                    frame.frameIndex(), paired.detection() != null && "live-sampled-onnx".equals(paired.detection().backend()));
+                    frame.frameIndex(), time, sampled);
         }
 
         if (latestFrameTimeUs > 0 && time > latestFrameTimeUs) {
@@ -768,9 +1175,7 @@ final class FusionEngine implements Serializable {
 
         Long sweepTime = paired.sweep() == null ? null : paired.sweep().eventTimeUs();
 
-        String detectionStatus = paired.detection() == null ? "missing" : paired.detection().status();
-
-        if ("ok".equals(detectionStatus) || "cached".equals(detectionStatus)) {
+        if (visionAvailable) {
 
             detectionMissingFrames = 0;
 
@@ -780,7 +1185,6 @@ final class FusionEngine implements Serializable {
 
         }
 
-        boolean visionAvailable = "ok".equals(detectionStatus) || "cached".equals(detectionStatus);
         var boxes = visionAvailable ? distinctBoxes(paired.detection().boxes()) : List.<DetectionBox>of();
         if (paired.sweep() != null && paired.sweep().eventTimeUs() != analyzedSweepUs) {
             currentRadarPointAssessments = radarBackground.observe(paired.sweep(), point -> protectedVesselReturn(point, boxes, time));
@@ -806,10 +1210,10 @@ final class FusionEngine implements Serializable {
         for (var entry : dormant.expire(time))
             audit(outputs, time, "DORMANT_POOL", "EXPIRED", "ttl_elapsed", null, entry.targetId(), null,
                     List.of(entry.entityId()), Map.of(), Map.of());
-        for (Track track : retired.values()) predictTrack(track, time);
+        for (Track track : retired.values()) predictTrack(track, time, plannedCoast);
 
         List<Track> predicted = new ArrayList<>(live.values());
-        for (Track track : predicted) predictTrack(track, time);
+        for (Track track : predicted) predictTrack(track, time, plannedCoast);
 
         double[][] costs = new double[predicted.size()][observations.size()];
         double[][] projectionPenalties = new double[predicted.size()][observations.size()];
@@ -839,11 +1243,24 @@ final class FusionEngine implements Serializable {
                 costs[row][column] = continuityCost(track, selected, time, observations,
                         config.usesJointRadarAssociation() ? visualCost(track, selected.box()) : cost(track, selected),
                         projectionPenalties[row][column]);
+                if (config.liveIdentityTracking && predicted.size() == 1 && observations.size() == 1
+                        && !(costs[row][column] < BIRTH_AND_MISS)) {
+                    if (!config.usesJointRadarAssociation() && isolatedRangeOutlier(track, selected, time)) {
+                        pairs[row][column] = new Observation(selected.box(), selected.cluster(), selected.candidates(),
+                                selected.conflict() == null ? "motion_inconsistent_radar" : selected.conflict(),
+                                selected.rangePenalty(), selected.explanation());
+                        costs[row][column] = .65;
+                    } else if (followsMeasuredMotion(track, selected, time)
+                            || confirmedCameraPan(track, selected, time, frame.frameRef()))
+                        costs[row][column] = .65;
+                }
 
             }
 
         }
 
+        if (config.liveIdentityTracking && !observations.isEmpty())
+            preferSeparatedHull(predicted, pairs, costs, time);
         for (int column = 0; column < observations.size(); column++) {
             double bestProjectionPenalty = Double.POSITIVE_INFINITY;
             for (int row = 0; row < predicted.size(); row++) {
@@ -902,6 +1319,7 @@ final class FusionEngine implements Serializable {
                 if (config.usesJointRadarAssociation()) blendReliableImageVelocity(track, time);
 
                 track.missed = 0;
+                observeRecovery(track, time, selected.conflict() == null && !competition.ambiguousDetections()[column]);
 
                 append(track, reserve(selected, boundClusters), true, paired, sweepTime, observations, outputTracks, outputs);
                 if (selected.conflict() != null && (track.lastConflictRelinkUs == null
@@ -911,7 +1329,10 @@ final class FusionEngine implements Serializable {
                 }
 
             } else {
-                track.missed++;
+                // An intentional coast has no negative visual evidence. An actual
+                // empty detector result, including after a coast, counts once.
+                if (!config.liveIdentityTracking || visionAvailable && !plannedCoast) track.missed++;
+                if (visionAvailable && !plannedCoast) observeRecovery(track, time, false);
                 coasts.add(track);
             }
 
@@ -945,11 +1366,36 @@ final class FusionEngine implements Serializable {
             Track track = new Track(trackId, observation.box(), time, config,
                     cumulativeEgoOffsetX, cumulativeEgoOffsetY);
             var candidates = birthCandidates.getOrDefault(column, Map.of());
-            track.competitionAtBirth = competition.ambiguousDetections()[column]
+            // In a 1x1 assignment the runner-up is "miss + birth". It is
+            // uncertainty, but there is no competing ship. Still create the
+            // tentative fragment and require the full isolated-return checks.
+            boolean isolatedChoice = config.liveIdentityTracking && observations.size() == 1
+                    && predicted.size() == 1 && candidates.size() == 1
+                    && entities.operatorNumber(predicted.get(0).id) > 0
+                    && Objects.equals(entities.resolve(candidates.keySet().iterator().next()),
+                                      entities.resolve(predicted.get(0).id));
+            track.competitionAtBirth = (!isolatedChoice && competition.ambiguousDetections()[column])
                     || candidates.keySet().stream().anyMatch(id -> candidateOwners.getOrDefault(id, 0) > 1);
 
             live.put(track.id, track);
             entities.register(track.id, time);
+            if (config.liveIdentityTracking) {
+                track.identityWitnesses = new LinkedHashSet<>();
+                for (String id : candidates.keySet()) {
+                    Track previous = tracked(id);
+                    if (previous == null) continue;
+                    if (entities.operatorNumber(id) > 0) track.identityWitnesses.add(id);
+                    else if (previous.identityWitnesses != null)
+                        for (String witness : previous.identityWitnesses) {
+                            Track known = tracked(witness);
+                            if (known != null && known.lastDetectionUs < time && time < memoryExpiresAt(known)
+                                    && entities.operatorNumber(witness) > 0
+                                    && matchedTracks.stream().noneMatch(m ->
+                                        Objects.equals(entities.resolve(m),entities.resolve(witness))))
+                                track.identityWitnesses.add(witness);
+                        }
+                }
+            }
             candidates.forEach((id, version) -> track.candidates.put(id,
                     new RelinkCandidate(id, version, time)));
             track.ambiguousRelink = track.competitionAtBirth || candidates.size() > 1;
@@ -986,7 +1432,7 @@ final class FusionEngine implements Serializable {
                 exclusive = selected.conflict() == null && radarInnovation(coast, selected.cluster());
             }
             boolean radarSupport = exclusive && (separated || independentAnchor(coast, selected.cluster()));
-            boolean keepForModality = observations.isEmpty() && config.maxCoastFrames == FusionConfig.DEFAULT_MAX_COAST_FRAMES
+            boolean keepForModality = !config.liveIdentityTracking && observations.isEmpty() && config.maxCoastFrames == FusionConfig.DEFAULT_MAX_COAST_FRAMES
                     && coast.lastRadarSweepTime != null && coast.filter.rangeM() != null
                     && time - lastSupport(coast) <= config.visionHoldMaxUs
                     && coast.lastRadarSweepTime <= coast.lastDetectionUs;
@@ -997,6 +1443,19 @@ final class FusionEngine implements Serializable {
                     && time - coast.lastDetectionUs <= 740_000 && coast.lastRadarSweepTime != null
                     && time - coast.lastRadarSweepTime < config.radarFreshUs
                     && live.size() == 1 && observations.isEmpty();
+            if (config.liveIdentityTracking) {
+                // Never slide the visual deadline forward on radar-only updates.
+                boolean extended = time - coast.lastDetectionUs > coastDurationUs();
+                boolean recent = radarAnchorFresh(coast, time);
+                if (extended && (!recent || !observations.isEmpty() && !separated
+                        || selected.conflict() != null || claimed != null && !radarSupport)) {
+                    coastAlert(coast, time, paired.emittedAtUs(), interval(coast, time) != null, outputs);
+                    retire(coast, time, outputs);
+                    continue;
+                }
+                keepForModality = recent;
+                coastAnchor = coast.lastDetectionUs;
+            }
             if (!radarSupport && !keepForModality && !retainForShortReturn
                     && (time - coastAnchor > coastDurationUs() || !boundedImage(coast))) {
                 coastAlert(coast, time, paired.emittedAtUs(), interval(coast, time) != null, outputs);
@@ -1027,7 +1486,12 @@ final class FusionEngine implements Serializable {
             radarFootprints.associate(paired.sweep(), outputTracks, shadowRadarClusters, currentRadarPointAssessments,
                     radarBackground, config);
         }
-        for (var row : outputTracks) emitQuadrant(live.get(row.track().targetId()), time, sweepTime, outputs);
+        for (var row : outputTracks) {
+            var subject = live.get(row.track().targetId());
+            if (config.liveVisualChecks && !isLiveBridge(paired) && visionAvailable && !plannedCoast)
+                inspectVessel(subject, time, sweepTime, outputs);
+            emitQuadrant(subject, time, sweepTime, outputs);
+        }
 
         if (outputTracks.isEmpty() && sweepTime == null) {
 
@@ -1053,7 +1517,8 @@ final class FusionEngine implements Serializable {
                 sweepTime == null ? List.of() : currentRadarClusters,
                 sweepTime == null ? List.of() : currentRadarPointAssessments,
                 sweepTime == null ? List.of() : shadowRadarClusters));
-        advanceHypotheses(time, sweepTime, outputs);
+        advanceHypotheses(time, sweepTime, outputs, !isLiveBridge(paired), plannedCoast);
+        reconcileAuthority();
         retryPending(changedDependencies, Math.max(latestFrameTimeUs, latestArrivalUs), outputs);
     }
 
@@ -1455,8 +1920,17 @@ final class FusionEngine implements Serializable {
         double areaRatio = boxArea(box) / boxArea(track.lastBox);
         double shift = Math.min(centerDistance(track.predictedBox(), box), centerDistance(track.lastBox, box));
         boolean imageAnchor = iou(track.predictedBox(), box) >= .48 || iou(track.lastBox, box) >= .55;
+        // A narrowing stern can fit inside its previous box with low IoU. Only relax
+        // the isolated 1:1 case, with no contrary radar or competing historical track.
+        boolean narrowReturn = config.liveIdentityTracking && areaRatio >= .28 && areaRatio < .55
+                && shift <= 85 && (inside(track.lastBox, centerX(box), centerY(box))
+                    || inside(track.predictedBox(), centerX(box), centerY(box)))
+                && Math.abs(centerY(track.lastBox) - centerY(box)) <= .55 * track.filter.height();
         if (confirmedRadar && areaRatio >= .13 && areaRatio <= 8 && shift <= 88
                 || imageAnchor && areaRatio >= .42 && areaRatio <= 2.4 && shift <= 45
+                || config.liveIdentityTracking && observation.conflict() == null
+                    && (radar == null || !radar.valid(config) || confirmedRadar)
+                    && (narrowReturn || imageAnchor && areaRatio >= .28 && areaRatio <= 2.4 && shift <= 85)
                 || panningRadarAnchor(track, box, observation, time, areaRatio)) {
             costs[0][0] = .65;
             return true;
@@ -1506,6 +1980,117 @@ final class FusionEngine implements Serializable {
         return Math.hypot(dx - du, dy - dv) <= Math.min(12, .4 * (old.x2() - old.x1()));
     }
 
+    // A single projected background return must not split a well observed
+    // translating hull. Mark a radar conflict on the association so append()
+    // cannot assimilate the rejected range or mark it as a valid measurement.
+    private boolean isolatedRangeOutlier(Track track, Observation obs, long time) {
+        if (track.lastRadarSweepTime == null
+                || track.lastRangeM == null || time - track.lastRadarSweepTime > config.radarFreshUs
+                || track.lastRadarSweepTime < track.lastDetectionUs - config.radarFreshUs
+                || track.previousDetectionUs == null || track.previousBox == null || track.missed != 0
+                || phase(track) != TrackPhase.CONFIRMED || entities.operatorNumber(track.id) <= 0
+                || track.visionMeasurements < 5 || track.ambiguousRelink || !sameClass(track,obs.box())
+                || track.lastRadarSweepTime < track.lastDetectionUs
+                    && track.lastDetectionUs - track.lastRadarSweepTime > MAX_VISUAL_CHAIN_US
+                || track.lastConflictRelinkUs != null && track.lastConflictRelinkUs >= track.lastDetectionUs
+                || obs.cluster() == null || !obs.cluster().valid(config)
+                || radarInnovation(track, obs.cluster())) return false;
+        long dt = time - track.lastDetectionUs, prior = track.lastDetectionUs - track.previousDetectionUs;
+        if (dt <= 0 || prior <= 0 || dt > Math.min(400_000,coastDurationUs()) || prior > MAX_VISUAL_CHAIN_US
+                || dt > 2.25 * prior || prior > 2 * dt) return false;
+        var a = track.previousBox;
+        var b = track.lastBox;
+        var c = obs.box();
+        if (Math.min(Math.min(a.confidence(), b.confidence()), c.confidence()) < .45
+                || !compatibleExtent(b,c) || !compatibleExtent(a,b)) return false;
+        double ratio = (double) dt / prior;
+        double dx = centerX(c)-centerX(b), dy = centerY(c)-centerY(b);
+        double vx = ratio * (centerX(b)-centerX(a)), vy = ratio * (centerY(b)-centerY(a));
+        double w = b.x2()-b.x1(), h = b.y2()-b.y1();
+        if (Math.abs(dx) < .4*w || Math.abs(dx) >= 1.5*w || dx*vx <= 0 || Math.abs(dy) >= .45*h
+                || Math.hypot((dx-vx)/w, (dy-vy)/h) >= .4) return false;
+        if ("range_jump_conflict".equals(obs.conflict()) && dt <= MAX_VISUAL_CHAIN_US
+                && Math.abs(obs.cluster().rangeM() - track.lastRangeM) > MAX_RANGE_JUMP_M) return true;
+        // The sampling stride doubled. Require a second independent velocity
+        // baseline and a tight forecast before disregarding a smaller residual.
+        if (dt < 1.5*prior || track.imageSamples == null || track.imageSamples.size() < 3
+                || obs.conflict() != null || Math.hypot((dx-vx)/w, (dy-vy)/h) > .26) return false;
+        var history = track.imageSamples.descendingIterator();
+        if (history.next().time()!=track.lastDetectionUs || history.next().time()!=track.previousDetectionUs)
+            return false;
+        var earlier = history.next();
+        long duration = track.previousDetectionUs - earlier.time();
+        if (duration <= 0 || duration > MAX_VISUAL_CHAIN_US) return false;
+        double vx2 = (centerX(a) - centerX(earlier.box())) * dt / duration;
+        double vy2 = (centerY(a) - centerY(earlier.box())) * dt / duration;
+        return dx*vx2 > 0 && Math.hypot((dx-vx2)/w, (dy-vy2)/h) < .35;
+    }
+
+    private boolean confirmedCameraPan(Track track, Observation obs, long time, String ref) {
+        long gap=time-track.lastDetectionUs;
+        if (config.liveIdentityMediaRoot == null || track.lastMeasuredRef == null
+                || track.lastMeasuredUs != track.lastDetectionUs || gap<=0 || gap>Math.min(800_000,coastDurationUs())
+                || phase(track)!=TrackPhase.CONFIRMED || track.visionMeasurements<5
+                || !sameClass(track, obs.box()) || track.ambiguousRelink) return false;
+        var a=track.lastBox;
+        var b=obs.box();
+        double w=a.x2()-a.x1(),h=a.y2()-a.y1();
+        double dx=Math.abs(centerX(b)-centerX(a)),dy=Math.abs(centerY(b)-centerY(a));
+        if (w<48 || h<20 || dx<.45*w || dx>Math.min(4*w,config.maxImageSpeedPxPerSecond*gap/1e6+w)
+                || dy>h || Math.abs(Math.log((b.x2()-b.x1())/w))>.35
+                || Math.abs(Math.log((b.y2()-b.y1())/h))>.42) return false;
+        if (obs.cluster()!=null && obs.cluster().valid(config) && track.lastRangeM!=null
+                && !radarInnovation(track,obs.cluster())) return false;
+        return LiveHullAppearance.pan(config.liveIdentityMediaRoot,track.lastMeasuredRef,a,ref,b);
+    }
+
+    // A sampled camera pan can move an entire box between adjacent observations.
+    // Use only a short, well-supported velocity baseline and never break a tie this way.
+    private boolean followsMeasuredMotion(Track track, Observation obs, long time) {
+        if (track.previousDetectionUs == null || track.previousBox == null || track.missed > 1
+                || !sameClass(track, obs.box()) || phase(track) != TrackPhase.CONFIRMED
+                || track.visionMeasurements < config.admissionMinObservations) return false;
+        long dt = time - track.lastDetectionUs, baseline = track.lastDetectionUs - track.previousDetectionUs;
+        if (dt <= 0 || baseline <= 0 || dt > Math.min(400_000, coastDurationUs()) || baseline > MAX_VISUAL_CHAIN_US)
+            return false;
+        if (obs.cluster() != null && obs.cluster().valid(config) && track.lastRangeM != null
+                && !radarInnovation(track, obs.cluster())) return false;
+        var a = track.lastBox;
+        var b = obs.box();
+        double w = a.x2()-a.x1(), h = a.y2()-a.y1();
+        double ratio = (double) dt / baseline;
+        if (w < 15 || h < 8 || ratio > 4) return false;
+        // The centre of a box clipped by the border moves at half the speed
+        // of its visible inner edge. Continue only on a consistent inward run.
+        var prior = track.previousBox;
+        boolean left = a.x1() <= 2 && prior.x1() <= 2 && b.x1() > 2;
+        boolean right = a.x2() >= imageWidthPx-2 && prior.x2() >= imageWidthPx-2 && b.x2() < imageWidthPx-2;
+        if ((left || right) && dt <= MAX_VISUAL_CHAIN_US && track.missed == 0
+                && obs.conflict() == null && w >= 40 && h >= 16
+                && Math.abs(centerY(b)-centerY(a)) <= .4*h
+                && Math.abs(Math.log((b.x2()-b.x1())/w)) < .3
+                && Math.abs(Math.log((b.y2()-b.y1())/h)) < .45) {
+            double speed = left ? a.x2()-prior.x2() : prior.x1()-a.x1();
+            double shift = left ? b.x2()-a.x2() : a.x1()-b.x1();
+            if (speed > .12*w && shift > 0 && shift < 2.2*w
+                    && Math.abs(shift-ratio*speed) <= .35*w) return true;
+        }
+        if (Math.abs(Math.log((b.x2()-b.x1())/w)) > .35
+                || Math.abs(Math.log((b.y2()-b.y1())/h)) > .35) return false;
+        double dx = centerX(b)-centerX(a), dy = centerY(b)-centerY(a);
+        double vx = ratio * (centerX(a)-centerX(track.previousBox));
+        double vy = ratio * (centerY(a)-centerY(track.previousBox));
+        double product = dx*vx + dy*vy;
+        if (product <= 0 || Math.abs(dx) >= 2*w || Math.abs(dy) >= h) return false;
+        if (Math.hypot((dx-vx)/w,(dy-vy)/h) < .52) return true;
+        // A camera turn can reverse the small vertical drift before the much
+        // larger horizontal one. Check direction and speed on the dominant axis.
+        return dt <= 330_000 && track.missed == 0 && Math.abs(dy) < .4*h
+                && Math.abs(dx) < 1.4*w && Math.abs(dx) >= .5*w
+                && product > .78 * Math.hypot(dx,dy) * Math.hypot(vx,vy)
+                && vx/dx >= .45 && vx/dx <= 1.8;
+    }
+
     private double continuityCost(Track track, Observation observation, long time, List<Observation> scene, double base,
                                  double measurementProjectionPenalty) {
         var next = observation.box();
@@ -1514,7 +2099,24 @@ final class FusionEngine implements Serializable {
         long gap = time - track.lastDetectionUs;
         long cadenceUs = track.previousDetectionUs == null ? Math.max(1, frameCadenceUs)
                 : track.lastDetectionUs - track.previousDetectionUs;
+        if (config.liveIdentityTracking && detectionCadenceUs > 0) cadenceUs = detectionCadenceUs;
+        // The frame clock includes intentionally unsampled images. At a stride
+        // change, the previous detector interval can be much shorter than this one.
         long visualChainUs = Math.min(MAX_VISUAL_CHAIN_US, Math.max(95_000, cadenceUs * 3 / 2));
+        if (config.liveIdentityTracking && track.missed == 0)
+            visualChainUs = Math.min(coastDurationUs(), visualChainUs);
+        // Widen only the association test, never the KF state or the risk envelope.
+        // Do not compete away a neighbouring hull or override a radar contradiction.
+        boolean reconnect = protecting(track.id, time) && gap > 0 && gap <= MOTION_MAX_US
+                && track.missed == 0 && observation.conflict() == null
+                && (observation.cluster() == null || !observation.cluster().valid(config)
+                    || track.lastRadarSweepTime == null || radarInnovation(track, observation.cluster()))
+                && scene.stream().noneMatch(o -> o.box() != next && nearby(next, o.box()))
+                && live.values().stream().noneMatch(t -> t != track && (nearby(next,t.lastBox)
+                    || nearby(next,t.predictedBox())));
+        if (reconnect) visualChainUs = Math.min(MOTION_MAX_US, coastDurationUs());
+        if (config.liveIdentityTracking && gap > coastDurationUs() && !radarAnchorFresh(track, time))
+            return Double.POSITIVE_INFINITY;
         var previous = track.lastBox;
         double overlap = iou(previous, next);
         boolean consecutiveEvidence = track.missed == 0 && track.lastVisionUs != null
@@ -1528,6 +2130,14 @@ final class FusionEngine implements Serializable {
         if (direct && !config.usesJointRadarAssociation() && Double.isFinite(base)) {
             double recent = .58 * (1 - overlap) + .26 * Math.min(1, centerDistance(previous, next) / config.centerGatePx);
             return Math.min(base, recent + .18) + Math.min(.18, measurementProjectionPenalty);
+        }
+        if (config.liveIdentityTracking && gap > coastDurationUs() && radarAnchorFresh(track, time)
+                && observation.conflict() == null && (radar == null || radarInnovation(track, radar))
+                && scene.stream().noneMatch(other -> other.box() != next && nearby(next, other.box()))
+                && live.values().stream().noneMatch(other -> other != track && nearby(next, other.predictedBox()))) {
+            double projectedOverlap = iou(track.predictedBox(), next);
+            if (projectedOverlap >= .4 && centerDistance(track.predictedBox(), next) <= .55*track.filter.width())
+                return .15 + .3 * (1 - projectedOverlap) + measurementProjectionPenalty;
         }
         if (shortReconnect && observation.conflict() == null)
             return .12 + .28 * (1 - overlap) + measurementProjectionPenalty;
@@ -1562,6 +2172,11 @@ final class FusionEngine implements Serializable {
         double noise = config.kalmanR / Math.max(.05, next.confidence()) + 144;
         double rx = noise + width * width * .012, ry = noise + height * height * .012;
         double sx = track.filter.covarianceX() + rx, sy = track.filter.covarianceY() + ry;
+        if (reconnect) {
+            double drift = Math.min(24, .20 * Math.min(width, height)) * gap / MOTION_MAX_US;
+            sx += drift * drift;
+            sy += drift * drift;
+        }
         double dx = centerX(next) - track.filter.centerX(), dy = centerY(next) - track.filter.centerY();
         double nis = dx * dx / sx + dy * dy / sy;
         if (gap <= visualChainUs && track.previousBox != null && cadenceUs > 0) {
@@ -1600,6 +2215,65 @@ final class FusionEngine implements Serializable {
         return image + measurementProjectionPenalty + (direct && overlap > .85 ? .06 : 0)
                 + .12 * Math.min(1, nis / IMAGE_NIS_LIMIT) + .24 * scaleChange + scalePenalty
                 + (gap > visualChainUs ? .20 : .10 * Math.max(0, (double) gap / Math.max(1, cadenceUs) - 1));
+    }
+
+    /**
+     * A detector may temporarily envelope two overlapping hulls. If it later emits
+     * both that broad box and the same partial view seen earlier, prefer the latter
+     * for the original track. Keep both observations and the global assignment.
+     */
+    private void preferSeparatedHull(List<Track> tracks, Observation[][] pairs, double[][] costs, long time) {
+        for (int row = 0; row < tracks.size(); row++) {
+            Track t = tracks.get(row);
+            if (t.missed > 0 || phase(t) != TrackPhase.CONFIRMED || t.previousBox == null
+                    || t.lastVisionUs == null || t.lastVisionUs != t.lastDetectionUs
+                    || time - t.lastDetectionUs > MAX_VISUAL_CHAIN_US) continue;
+            var last = t.lastBox;
+            var prev = t.previousBox;
+            double w = last.x2()-last.x1(), h = last.y2()-last.y1(), priorWidth = prev.x2()-prev.x1();
+            double left = Math.abs(last.x1()-prev.x1()), right = Math.abs(last.x2()-prev.x2());
+            if (t.splitEdge != null && (time - t.splitEdge.timeUs() > 2_000_000
+                    || (t.splitEdge.right() ? right : left) > .30*t.splitEdge.width())) t.splitEdge = null;
+            // A strong asymmetric contraction supplies the reference dimensions.
+            // Ordinary translation or symmetric zoom provides no such evidence.
+            if (t.previousDetectionUs != null && t.lastDetectionUs-t.previousDetectionUs <= MAX_VISUAL_CHAIN_US
+                    && w >= .38*priorWidth && w <= .72*priorWidth && Math.min(left,right) <= .10*w
+                    && Math.abs(h-(prev.y2()-prev.y1())) <= .22*h && iou(last,prev) >= .35
+                    && last.confidence() >= .5 && prev.confidence() >= .5)
+                t.splitEdge = new HullEdge(t.lastDetectionUs, right < left, w, h);
+            var edge = t.splitEdge;
+            if (edge == null || w < 1.35*edge.width() || pairs[row].length < 2) continue;
+            int wide = -1, narrow = -1;
+            boolean ambiguous = false;
+            for (int j = 0; j < pairs[row].length; j++) {
+                var obs = pairs[row][j];
+                var b = obs.box();
+                if (!(costs[row][j] < BIRTH_AND_MISS) || obs.conflict() != null
+                        || obs.cluster() != null || b.confidence() < .45) continue;
+                double bw = b.x2()-b.x1(), bh = b.y2()-b.y1();
+                if (Math.abs(bw-edge.width()) <= .18*edge.width()
+                        && Math.abs(bh-edge.height()) <= .22*edge.height()) {
+                    if (narrow >= 0) ambiguous = true;
+                    narrow = j;
+                } else if (iou(last,b) >= .65 && bw >= 1.35*edge.width()) {
+                    if (wide >= 0) ambiguous = true;
+                    wide = j;
+                }
+            }
+            if (ambiguous || wide < 0 || narrow < 0) continue;
+            var a = pairs[row][wide].box();
+            var b = pairs[row][narrow].box();
+            double endpoint = edge.right() ? b.x2() : b.x1();
+            if (Math.abs(endpoint-(edge.right() ? a.x2() : a.x1())) > .08*edge.width()
+                    || Math.abs(endpoint-(edge.right() ? last.x2() : last.x1())) > .2*edge.width()
+                    || b.x2()-b.x1() > .72*(a.x2()-a.x1())
+                    || Math.min(a.y2(),b.y2())-Math.max(a.y1(),b.y1()) < .8*(b.y2()-b.y1())) continue;
+            for (int k = 0; k < tracks.size(); k++)
+                if (k != row && costs[k][narrow] < BIRTH_AND_MISS) ambiguous = true;
+            if (ambiguous) continue;
+            costs[row][wide] += .75;
+            costs[row][narrow] = Math.min(costs[row][narrow], .18);
+        }
     }
 
     private double measurementProjectionPenalty(Track track, Observation observation) {
@@ -1714,7 +2388,8 @@ final class FusionEngine implements Serializable {
         for (Track old : retired.values()) addCandidate(byEntity, old, observation, time, assignedTracks, queryTrackId);
         for (Track old : live.values()) addCandidate(byEntity, old, observation, time, assignedTracks, queryTrackId);
         var ranked = byEntity.values().stream().sorted(Comparator
-                .comparing((Track old) -> measuredVisualFrames(old) < 3)
+                .comparing((Track old) -> !protecting(old.id, time))
+                .thenComparing(old -> measuredVisualFrames(old) < 3)
                 .thenComparingDouble(old -> relinkDistanceScore(old, observation.box()))
                 .thenComparing(old -> old.id)).limit(4).toList();
         var result = new LinkedHashMap<String, Long>();
@@ -1724,6 +2399,7 @@ final class FusionEngine implements Serializable {
 
     private void addCandidate(Map<String, Track> byEntity, Track old, Observation observation, long time,
                               Set<String> assignedTracks, String queryTrackId) {
+        if (config.liveIdentityTracking && entities.operatorNumber(old.id) <= 0) return;
         if (old.id.equals(queryTrackId) || time <= old.lastDetectionUs
                 || !physicallyPlausible(old, observation, time)) return;
         String entity = entities.resolve(old.id);
@@ -1731,6 +2407,13 @@ final class FusionEngine implements Serializable {
         long expiry = memoryExpiresAt(old);
         if (time >= expiry) return;
         Track previous = byEntity.get(entity);
+        // Match the representative chosen by advanceHypotheses. A much older
+        // fragment can look closer only because its covariance is larger.
+        if (config.liveIdentityTracking && previous != null && measuredVisualFrames(old) >= 3
+                && measuredVisualFrames(previous) >= 3) {
+            if (old.lastDetectionUs > previous.lastDetectionUs) byEntity.put(entity, old);
+            return;
+        }
         if (previous == null || measuredVisualFrames(old) >= 3 && measuredVisualFrames(previous) < 3
                 || (measuredVisualFrames(old) >= 3) == (measuredVisualFrames(previous) >= 3)
                 && relinkDistanceScore(old, observation.box())
@@ -1790,15 +2473,32 @@ final class FusionEngine implements Serializable {
                     && b.box().confidence() >= .60 && iou(a.box(), b.box()) == 0;
             var ar = first.cluster();
             var br = second.cluster();
+            boolean separateRange = ar != null && br != null
+                    && Math.abs(ar.rangeM() - br.rangeM()) > Math.max(config.clusterWidthM, ar.widthM() + br.widthM());
             boolean separateRadar = ar != null && br != null && "valid".equals(first.radarStatus())
                     && "valid".equals(second.radarStatus()) && ar.radarSweepTimeUs() == br.radarSweepTimeUs()
                     && !sharesReturn(ar, br)
-                    && (Math.abs(ar.rangeM() - br.rangeM()) > Math.max(config.clusterWidthM, ar.widthM() + br.widthM())
-                        || separateRadarProjection(ar, br));
+                    && (separateRange || separateRadarProjection(ar, br));
             if (!separateVision && !separateRadar) continue;
+            if (config.liveIdentityTracking) {
+                boolean weak = !separateVision && !separateRange && (a == null || b == null);
+                long sweep = separateRadar ? ar.radarSweepTimeUs() : 0;
+                observeSeparation(first.track().targetId(),second.track().targetId(),weak,sweep);
+                observeSeparation(second.track().targetId(),first.track().targetId(),weak,sweep);
+            }
             entities.recordCannotLink(first.track().targetId(), second.track().targetId(), time,
                     separateRadar ? "same_frame_independent_radar_clusters" : "same_frame_visual_coexistence");
         }
+    }
+
+    private void observeSeparation(String target, String prior, boolean weak, long sweep) {
+        var track = live.get(target);
+        if (track == null || track.identityWitnesses == null || !track.identityWitnesses.contains(prior)
+                || entities.operatorNumber(target) > 0) return;
+        if (track.unconfirmedRadarSplits == null) track.unconfirmedRadarSplits = new HashMap<>();
+        // Zero is a durable positive decision. Reusing a sweep on several frames is one vote.
+        track.unconfirmedRadarSplits.merge(prior, weak ? sweep : 0L,
+                (first, next) -> first.equals(next) ? first : 0L);
     }
 
     private static boolean separateRadarProjection(RadarBoxClusterer.Cluster first, RadarBoxClusterer.Cluster second) {
@@ -1818,7 +2518,8 @@ final class FusionEngine implements Serializable {
         auditHypothesis(track, time, "tracklet_retired", outputs);
     }
 
-    private void advanceHypotheses(long time, Long sweepTime, Outputs outputs) throws Exception {
+    private void advanceHypotheses(long time, Long sweepTime, Outputs outputs, boolean allowRepeatReview,
+                                   boolean plannedCoast) throws Exception {
         for (Track track : List.copyOf(live.values())) {
             var h = track.hypothesis;
             if (h != null && h.expire(time)) auditHypothesis(track, time, "hard_deadline", outputs);
@@ -1834,7 +2535,8 @@ final class FusionEngine implements Serializable {
                 continue;
             }
             if (track.lastDetectionUs != time) {
-                if (h != null && time - track.lastDetectionUs > RADAR_BRIDGE_US && h.interrupt())
+                if (h != null && !(config.liveIdentityTracking && (plannedCoast || reviewInFlight(track,time)))
+                        && time - track.lastDetectionUs > RADAR_BRIDGE_US && h.interrupt())
                     auditHypothesis(track, time, "observation_chain_interrupted", outputs);
                 continue;
             }
@@ -1843,6 +2545,7 @@ final class FusionEngine implements Serializable {
             var candidates = new TreeMap<String, Track>();
             long bornAt = entities.tracklet(track.id).firstUs();
             for (Track old : retired.values()) if (entities.resolve(old.id) != null
+                    && (!config.liveIdentityTracking || entities.operatorNumber(old.id) > 0)
                     && old.lastDetectionUs < bornAt && physicallyPlausible(old, current, bornAt)) {
                 candidates.put(old.id, old);
                 track.candidates.putIfAbsent(old.id, new RelinkCandidate(old.id, old.revision, bornAt));
@@ -1859,7 +2562,7 @@ final class FusionEngine implements Serializable {
             for (String id : track.candidates.keySet()) {
                 var old = live.get(id);
                 if (old != null && old != track && old.lastDetectionUs < bornAt && old.missed > 0
-                        && bornAt - old.lastDetectionUs <= 900_000
+                        && (bornAt - old.lastDetectionUs <= 900_000 || projectedExit(old))
                         && entities.resolve(old.id) != null && bornAt < memoryExpiresAt(old))
                     candidates.put(id, old);
             }
@@ -1869,6 +2572,8 @@ final class FusionEngine implements Serializable {
                 if (old != null && entities.resolve(old.id) != null && hasRadarBridge(old, track)) candidates.put(id, old);
             }
             String root = entities.resolve(track.id);
+            // Include the checkpointed shortlist in the filter, including old job versions.
+            if (config.liveIdentityTracking) candidates.values().removeIf(old -> entities.operatorNumber(old.id) <= 0);
             if (root != null) candidates.values().removeIf(old -> !entities.canMerge(root, entities.resolve(old.id)));
             var representatives = new LinkedHashMap<String, Track>();
             for (var old : candidates.values()) representatives.merge(entities.resolve(old.id), old,
@@ -1879,6 +2584,13 @@ final class FusionEngine implements Serializable {
                         return first.lastDetectionUs >= next.lastDetectionUs ? first : next;
                     });
             candidates.values().retainAll(representatives.values());
+            if (config.liveIdentityTracking) {
+                // Do not count two generations of the same public identity as competitors.
+                track.candidates.keySet().removeIf(id -> {
+                    Track representative = representatives.get(entities.resolve(id));
+                    return entities.operatorNumber(id) <= 0 || representative != null && !id.equals(representative.id);
+                });
+            }
             if (candidates.values().stream().anyMatch(old -> measuredVisualFrames(old) >= 3))
                 candidates.values().removeIf(old -> measuredVisualFrames(old) < 3);
             if (h == null && candidates.isEmpty() && !track.competitionAtBirth) continue;
@@ -1900,6 +2612,9 @@ final class FusionEngine implements Serializable {
                 if (entity != null) topology.put(entity, entities.version(entity));
             }
             boolean competing = topology.size() > 1 || live.values().stream().anyMatch(other -> other != track
+                    && !(config.liveIdentityTracking && entities.operatorNumber(other.id) > 0
+                         && topology.containsKey(entities.resolve(other.id))
+                         && other.lastDetectionUs < bornAt && other.missed > 0)
                     && (iou(track.predictedBox(), other.predictedBox()) >= .25
                     || candidates.values().stream().anyMatch(old -> competesForRelink(old, track, other, time, sweepTime))));
             boolean opened = h.state == RelinkHypothesis.State.OPEN;
@@ -1909,10 +2624,22 @@ final class FusionEngine implements Serializable {
             if (opened || changed) {
                 auditHypothesis(track, time, changed ? "candidate_graph_changed" : "observe", outputs);
             }
-            int measuredSamples = track.age - track.missed;
-            boolean freshEvidence = track.relinkSamplesSubmitted < 3 && track.lastRelinkReviewUs != Long.MIN_VALUE
+            int measuredSamples = config.liveIdentityTracking ? track.visionMeasurements : track.age - track.missed;
+            // Once the review has been dispatched, later frames can independently
+            // resolve the return. Never replace a live review with a new number.
+            if (config.liveIdentityTracking && config.liveVisualChecks && !plannedCoast
+                    && !h.hadCompetition && !competing && h.candidates.size() == 1
+                    && track.relinkSamplesSubmitted > 0 && time > track.lastRelinkReviewUs
+                    && entities.operatorNumber(track.id) == 0 && measuredSamples >= 3
+                    && tryMeasuredReturn(track, candidates.firstEntry().getValue(), time, outputs)) continue;
+            boolean freshEvidence = !reviewInFlight(track,time)
+                    && track.relinkSamplesSubmitted < 3 && track.lastRelinkReviewUs != Long.MIN_VALUE
                     && time - track.lastRelinkReviewUs >= 600_000 && measuredSamples >= 5;
-            if (phase(track) == TrackPhase.CONFIRMED && time < h.validUntil && !h.candidates.isEmpty()
+            // A return can be confirmed while YOLO is still draining. Admit the first
+            // identity review here, but wait for fresh frames before re-sampling it.
+            if ((allowRepeatReview || track.relinkSamplesSubmitted == 0)
+                    && phase(track) == TrackPhase.CONFIRMED && time < h.validUntil && !h.candidates.isEmpty()
+                    && (!config.liveIdentityTracking || entities.operatorNumber(track.id) == 0)
                     && (track.lastRelinkReviewEpoch != h.candidateGraphEpoch || freshEvidence)) {
                 submitRelinkReview(track, time, sweepTime, "candidate_graph", outputs);
             }
@@ -1950,6 +2677,133 @@ final class FusionEngine implements Serializable {
             }
             h.record(time, track.lastVisionUs, Objects.equals(sweepTime, track.lastRadarSweepTime) ? sweepTime : null);
         }
+    }
+
+    // A convincing sequence of later sightings used to be lost when the early review
+    // promoted the fragment before isolatedReturn had enough images. An already
+    // confirmed fragment must go through the versioned authority, not confirm() again.
+    private LiveHullAppearance.ReturnProof measuredReturn(Track track, Track old, long time) {
+        var h = track.hypothesis;
+        if (!config.liveIdentityTracking || !config.liveVisualChecks || config.liveIdentityMediaRoot == null
+                || old == null || phase(old) != TrackPhase.RETIRED || phase(track) != TrackPhase.CONFIRMED
+                || track.lastDetectionUs != time || track.missed != 0 || track.competitionAtBirth
+                || track.ambiguousRelink || h == null || h.terminal() || h.hadCompetition || h.competing()
+                || !h.candidates.equals(List.of(old.id)) || time >= h.validUntil
+                || entities.operatorNumber(old.id) <= 0 || entities.operatorNumber(track.id) != 0
+                || track.measuredKeyframes == null || track.measuredKeyframes.size() < 3
+                || old.measuredKeyframes == null || old.measuredKeyframes.size() < 3
+                || live.values().stream().anyMatch(other -> other != track && other.lastDetectionUs == time))
+            return null;
+        long born = entities.tracklet(track.id).firstUs();
+        if (born <= old.lastDetectionUs || born - old.lastDetectionUs > Math.min(3_500_000,config.maxOcclusionGapUs)
+                || time - born > config.visionHoldMaxUs
+                || !physicallyPlausible(old, new Observation(track.birthBox, null, List.of(), null, 0), born)
+                || !entities.canMerge(entities.resolve(track.id), entities.resolve(old.id))) return null;
+        double scale = measuredScale(old, track, born, time);
+        String root = isolatedReturn(track, time, 1, track.lastMeasuredRef, true, scale);
+        if (root == null || !root.equals(entities.resolve(old.id))) return null;
+        // The second post-gap sweep does not exist at the early review boundary.
+        // Re-evaluate the same independent radar gate as the review agent, with
+        // the actual new sightings, not an extrapolated range or a recycled sweep.
+        if (isolatedRadarReturn(old,track) && trust(track,false,time)
+                && time - track.lastRadarSweepTime <= config.radarFreshUs
+                && !recentConflict(track,time)) {
+            var first = track.measuredKeyframes.getFirst();
+            var prior = old.measuredKeyframes.getLast();
+            var physics = new cn.ship716.nav.agent.MotionProjectionTool().check(first,prior,config);
+            double confidence = (physics.physicsScore() + 1) / 2;
+            if (physics.feasible() && confidence >= Math.max(config.mergeRevisionMinConfidence, config.relinkMinJointScore))
+                return new LiveHullAppearance.ReturnProof(confidence, List.of(prior.frameRef(),first.frameRef(),
+                        "range:" + old.lastRadarSweepTime + ":" + old.lastRangeM,
+                        "range:" + track.firstRadarUs + ":" + track.firstRange,
+                        "range:" + track.lastRadarSweepTime + ":" + track.lastRangeM));
+        }
+        var gallery = new ArrayList<>(old.measuredKeyframes);
+        if (old.spacedKeyframes != null) gallery.addAll(old.spacedKeyframes);
+        if (old.representativeKeyframes != null) gallery.addAll(old.representativeKeyframes);
+        if (track.returnViews == null) track.returnViews = new LiveHullAppearance.Views();
+        var proof = LiveHullAppearance.measuredReturn(track.returnViews, config.liveIdentityMediaRoot,
+                gallery, track.measuredKeyframes);
+        if ((proof != null && proof.similarity() >= config.mergeRevisionMinConfidence) || scale < .85)
+            return proof;
+        var joint = LiveHullAppearance.measuredReturn(track.returnViews, config.liveIdentityMediaRoot,
+                gallery, track.measuredKeyframes, scale);
+        if (joint == null) return null;
+        var refs = new ArrayList<>(joint.references());
+        refs.add("scale:" + Double.toHexString(scale));
+        refs.add("range:" + old.lastRadarSweepTime + ":" + old.lastRangeM);
+        refs.add("range:" + track.firstRadarUs + ":" + track.firstRange);
+        refs.add("range:" + track.lastRadarSweepTime + ":" + track.lastRangeM);
+        return new LiveHullAppearance.ReturnProof(joint.similarity(), List.copyOf(refs));
+    }
+
+    // A longer gap cannot reuse a radar estimate. Require a fresh measured exit,
+    // two independent sweeps on return, and a consistent physical extent. Only
+    // used inside the versioned, single-candidate path with three distinct crops.
+    private double measuredScale(Track old, Track track, long born, long time) {
+        if (born - old.lastDetectionUs <= config.trackletCoastUs || track.birthImage == null
+                || track.birthImage.time() != born || old.lastRadarSweepTime == null
+                || old.lastRangeM == null || old.lastBearingDeg == null || track.firstRadarUs == null
+                || track.firstRange == null || track.firstBearingDeg == null || track.lastRangeM == null
+                || track.lastRadarSweepTime == null || track.lastRadarSweepTime <= track.firstRadarUs
+                || Math.abs(old.lastRadarSweepTime - old.lastDetectionUs) > config.visionFreshUs
+                || Math.abs(track.firstRadarUs - born) > config.visionFreshUs
+                || Math.abs(time - track.lastRadarSweepTime) > config.visionFreshUs
+                || !trust(old,false,old.lastRadarSweepTime) || !trust(track,false,time)
+                || recentConflict(track,time) || clipped(old.lastBox) || clipped(track.birthBox)) return 0;
+        double dt = (track.firstRadarUs - old.lastRadarSweepTime) / 1e6;
+        double angle = Math.abs(Math.IEEEremainder(old.lastBearingDeg - track.firstBearingDeg, 360));
+        if (!(dt > 0 && dt <= 3.5 && angle <= Math.min(12, 4 + 3 * dt)
+                && Math.abs(old.lastRangeM - track.firstRange) <= 2 * dt
+                && Math.abs(track.lastRangeM - track.firstRange) <= 1.5)) return 0;
+        var before = old.offsetAt(old.lastDetectionUs);
+        var after = track.offsetAt(born);
+        var a = old.lastBox;
+        var b = track.birthBox;
+        double dx = centerX(b) - centerX(a) - after[0] + before[0];
+        double dy = centerY(b) - centerY(a) - after[1] + before[1];
+        if (Math.abs(dx) > 1.5*(a.x2()-a.x1()) || Math.abs(dy) > 1.5*(a.y2()-a.y1())
+                || Math.abs(centerY(b)-centerY(a)) > a.y2()-a.y1()) return 0;
+        return LiveHullAppearance.rangeScale(a, old.lastRangeM, b, track.firstRange);
+    }
+
+    private boolean clipped(DetectionBox box) {
+        return box == null || box.x1() <= 4 || box.x2() >= imageWidthPx-4
+                || box.y1() <= 4 || box.y2() >= imageHeightPx-4;
+    }
+
+    private boolean tryMeasuredReturn(Track track, Track old, long time, Outputs outputs) throws Exception {
+        if (pendingAuthority() || authorityBlocked != null || track.lastIdentityComparisonUs > 0
+                && time - track.lastIdentityComparisonUs < 120_000) return false;
+        track.lastIdentityComparisonUs = time;
+        var proof = measuredReturn(track, old, time);
+        if (proof == null || proof.similarity() < config.mergeRevisionMinConfidence) return false;
+        var h = track.hypothesis;
+        String a = entities.resolve(old.id), b = entities.resolve(track.id);
+        var versions = Map.of(a, entities.version(a), b, entities.version(b));
+        var writes = new TreeMap<String,Long>();
+        versions.forEach((id,v) -> writes.put("entity:" + id,v));
+        var reads = new TreeMap<>(writes);
+        var bindings = new ArrayList<TargetInvariant.Binding>();
+        for (var t : List.of(old,track)) {
+            var fragment = entities.fragment(t.id);
+            reads.put("tracklet:" + fragment.trackletId(),fragment.trackletVersion());
+            bindings.add(new TargetInvariant.Binding(t.id, fragment.trackletId(), fragment.trackletVersion(),
+                    entities.resolve(t.id), phase(t)));
+        }
+        String hash = TargetInvariant.digest(proof.references());
+        String id = h.id + "/measured/" + h.generation + "/" + time + "/" + hash.substring(0,16);
+        var invariant = new TargetInvariant(bindings, old.lastDetectionUs, time, hash, reads, writes);
+        var scope = new RevisionCommand.RevisionScope(RevisionCommand.MERGE_ENTITY,
+                List.of(a,b), List.of(), old.lastDetectionUs, time);
+        var payload = AUTHORITY_JSON.createObjectNode().put("survivorEntityId",a).put("sourceEntityId",b)
+                .put("hypothesisId",h.id).put("generation",h.generation).put("candidateGraphEpoch",h.candidateGraphEpoch)
+                .put("validUntil",h.validUntil).put("measuredReturn",true);
+        var event = relinkSample(track,time,track.lastRadarSweepTime,"independent_measured_return");
+        var command = new RevisionCommand(scenarioId,runId,track.id,track.revision,time,
+                RevisionCommand.MERGE_ENTITY,hash,clipId,id,a,old.revision,old.id,event,id,scope,time,
+                h.validUntil,proof.similarity(),versions,payload,proof.references(),"live-measured-return-v1",null,invariant);
+        return applyRevisionCommand(command,outputs);
     }
 
     private boolean competesForRelink(Track old, Track target, Track other, long time, Long sweepTime) {
@@ -2003,26 +2857,98 @@ final class FusionEngine implements Serializable {
         return snapshotAtRevision(tracked(target));
     }
 
-    private void submitRelinkReview(Track track, long time, Long sweepTime, String reason, Outputs outputs)
-            throws Exception {
+    // Retired tracks remain readable as historical evidence. They are never fresh review subjects.
+    boolean activeRelinkSubject(String target, long now) {
+        var track = live.get(target);
+        var h = track == null ? null : track.hypothesis;
+        return h != null && !h.terminal() && now < h.validUntil && !h.candidates.isEmpty()
+                && phase(track) == TrackPhase.CONFIRMED;
+    }
+
+    long relinkEvidenceDeadline(String target) {
+        var track = live.get(target);
+        return track == null || track.hypothesis == null ? Long.MIN_VALUE : track.hypothesis.validUntil;
+    }
+
+    AnomalyEvent recoveryRelinkSample(String target, long afterUs, long now) {
+        if (!activeRelinkSubject(target, now)) return null;
+        var track = live.get(target);
+        if (track.lastDetectionUs <= afterUs || track.lastDetectionUs != latestFrameTimeUs
+                || track.hypothesis.state != RelinkHypothesis.State.COLLECTING) return null;
+        return relinkSample(track, latestFrameTimeUs, track.lastRadarSweepTime, "recovery_measured_samples");
+    }
+
+    private AnomalyEvent relinkSample(Track track, long time, Long sweepTime, String reason) {
         var h = track.hypothesis;
         String candidate = track.ambiguousRelink ? null : h.candidates.get(0);
         var prior = candidate == null ? null : tracked(candidate);
-        outputs.relinkReview(windowed(track, time, AnomalyEvent.Type.OCCLUSION_RELINK,
+        return windowed(track, time, AnomalyEvent.Type.OCCLUSION_RELINK,
                 reason + "=" + h.candidates, sweepTime, prior == null ? null : candidate, track.revision,
-                prior == null ? null : prior.revision, null, "PASSED", null));
-        track.lastRelinkReviewEpoch = h.candidateGraphEpoch;
+                prior == null ? null : prior.revision, null, "PASSED", null);
+    }
+
+    private void submitRelinkReview(Track track, long time, Long sweepTime, String reason, Outputs outputs)
+            throws Exception {
+        outputs.relinkReview(relinkSample(track, time, sweepTime, reason));
+        track.lastRelinkReviewEpoch = track.hypothesis.candidateGraphEpoch;
+        track.lastRelinkGeneration = track.hypothesis.generation;
         track.lastRelinkReviewUs = time;
         track.relinkSamplesSubmitted++;
+    }
+
+    private boolean reviewInFlight(Track t, long time) {
+        var h = t.hypothesis;
+        return config.liveIdentityTracking && h != null && !h.terminal()
+                && t.lastRelinkReviewUs != Long.MIN_VALUE && t.lastRelinkReviewUs > t.settledRelinkUs
+                && t.lastRelinkReviewEpoch == h.candidateGraphEpoch && t.lastRelinkGeneration == h.generation
+                && time - t.lastRelinkReviewUs < config.relinkReviewLeaseUs;
+    }
+
+    // Restored/reissued attempts have their own timestamp. A late reply from the
+    // previous attempt must never close a newer lease on the same track.
+    void relinkDispatched(AnomalyEvent event, long generation) {
+        Track t = live.get(event.targetId());
+        if (t == null || t.hypothesis == null || t.hypothesis.terminal()
+                || generation != t.hypothesis.generation || event.eventTimeUs() < t.lastRelinkReviewUs) return;
+        t.lastRelinkReviewUs = event.eventTimeUs();
+        t.lastRelinkReviewEpoch = t.hypothesis.candidateGraphEpoch;
+        t.lastRelinkGeneration = generation;
+    }
+
+    void settleRelink(AnomalyEvent event, long generation, boolean different) {
+        Track t = live.get(event.targetId());
+        if (t == null || t.hypothesis == null || t.hypothesis.terminal()
+                || generation != t.hypothesis.generation || event.eventTimeUs() != t.lastRelinkReviewUs) return;
+        t.settledRelinkUs = event.eventTimeUs();
+        if (different && !t.hypothesis.competing() && t.hypothesis.candidates.size() == 1
+                && t.hypothesis.candidates.get(0).equals(event.candidateTrackId()))
+            t.hypothesis.state = RelinkHypothesis.State.REJECTED;
+    }
+
+    // An extended track can end on a trusted, projected sweep well after its
+    // last visual box. Never substitute a later unprojected or stale echo.
+    private boolean projectedExit(Track old) {
+        return config.liveIdentityTracking && old.projectedRadarUs != null
+                && old.projectedRadarUs.equals(old.lastRadarSweepTime)
+                && old.projectedRadarUs > old.lastDetectionUs
+                && old.projectedRadarUs - old.lastDetectionUs <= config.visionHoldMaxUs
+                && entities.operatorNumber(old.id) > 0 && trust(old, false, old.projectedRadarUs);
     }
 
     private boolean contradictoryBridgeRadar(Track old, Track current) {
         if (old.lastRadarSweepTime == null || current.firstRadarUs == null || current.firstRange == null) return false;
         var returnFragment = entities.tracklet(current.id);
         if (returnFragment == null || Math.abs(current.firstRadarUs - returnFragment.firstUs()) > config.radarFreshUs
-                || Math.abs(old.lastRadarSweepTime - old.lastDetectionUs) > config.radarFreshUs) return false;
+                || !projectedExit(old) && Math.abs(old.lastRadarSweepTime - old.lastDetectionUs) > config.radarFreshUs) return false;
         double gap = (current.firstRadarUs - old.lastRadarSweepTime) / 1_000_000.0;
         if (gap <= 0) return true;
+        // A recent measured exit and entry outrank an extrapolation with
+        // uncalibrated Doppler. This only clears the range contradiction;
+        // the independent motion and ownership checks still apply.
+        if (!config.calibratedCompensatedRadialVelocity && projectedExit(old)
+                && current.firstRadarUs - old.lastRadarSweepTime <= config.radarFreshUs
+                && current.lastRadarSweepTime != null && current.lastRadarSweepTime > current.firstRadarUs
+                && trust(current,false,current.firstRadarUs) && consistentRadarPair(old,current)) return false;
         // For uncalibrated Doppler, use the actual range anchors rather than
         // projecting a signed range rate through a multi-second image outage.
         if (!config.calibratedCompensatedRadialVelocity && old.lastRangeM != null && gap > 1.5) {
@@ -2049,7 +2975,7 @@ final class FusionEngine implements Serializable {
         double age = FusionConfig.relinkAgeWeight(born - old.lastDetectionUs);
         if (age <= 0) return false;
         var before = ImageMotion.egoOffsetAt(old.imageSamples, old.lastDetectionUs);
-        var after = ImageMotion.egoOffsetAt(current.imageSamples, born);
+        var after = current.offsetAt(born);
         double raw = centerY(entry) - centerY(exit);
         double residual = Math.min(Math.abs(raw), Math.abs(raw - (after[1] - before[1])));
         double boxHeight = Math.max(exit.y2() - exit.y1(), entry.y2() - entry.y1());
@@ -2077,6 +3003,52 @@ final class FusionEngine implements Serializable {
         return Math.abs(track.lastRangeM - expected) <= 2 * sigma
                 && Math.abs(other.lastRangeM - expected) > 3 * sigma
                 && Math.abs(track.lastRangeM - other.lastRangeM) > config.clusterWidthM;
+    }
+
+    // A radar-only relink needs two actual range anchors, a plausible change of
+    // bearing and an independent motion check on measured (not projected) boxes.
+    private boolean isolatedRadarReturn(Track old, Track current) {
+        if (!config.liveIdentityTracking || entities.operatorNumber(old.id) <= 0
+                || current.competitionAtBirth || current.ambiguousRelink || current.candidates.size() != 1
+                || !current.candidates.containsKey(old.id)
+                || current.hypothesis != null && (current.hypothesis.hadCompetition || current.hypothesis.competing()
+                     || current.hypothesis.terminal() || current.hypothesis.candidates.size() != 1)
+                || old.lastRadarSweepTime == null || old.lastRangeM == null || old.lastBearingDeg == null
+                || current.firstRadarUs == null || current.firstRange == null || current.firstBearingDeg == null
+                || current.lastRadarSweepTime == null || current.lastRadarSweepTime <= current.firstRadarUs
+                || !trust(old,false,old.lastRadarSweepTime) || !trust(current,false,current.firstRadarUs)
+                || old.measuredKeyframes == null || old.measuredKeyframes.isEmpty()
+                || current.measuredKeyframes == null || current.measuredKeyframes.isEmpty()) return false;
+        long born = entities.tracklet(current.id).firstUs();
+        long dt = current.firstRadarUs - old.lastRadarSweepTime;
+        if (dt <= 0 || dt > config.visionHoldMaxUs || born <= old.lastDetectionUs
+                || !projectedExit(old) && Math.abs(old.lastRadarSweepTime - old.lastDetectionUs) > config.radarFreshUs
+                || Math.abs(current.firstRadarUs - born) > config.radarFreshUs
+                || contradictoryBridgeRadar(old,current) || edgeReturnContradiction(old,current,born)) return false;
+        if (!consistentRadarPair(old,current)) return false;
+        var check = new cn.ship716.nav.agent.MotionProjectionTool().check(
+                current.measuredKeyframes.getFirst(),old.measuredKeyframes.getLast(),config);
+        return check.feasible() && check.physicsScore() >= .70;
+    }
+
+    private boolean consistentRadarPair(Track old, Track current) {
+        if (old.lastRangeM == null || old.lastBearingDeg == null || current.firstBearingDeg == null
+                || current.firstRange == null || old.lastRadarSweepTime == null || current.firstRadarUs == null)
+            return false;
+        long dt = current.firstRadarUs - old.lastRadarSweepTime;
+        if (dt <= 0 || dt > config.visionHoldMaxUs) return false;
+        double predicted = old.lastRangeM;
+        if (config.calibratedCompensatedRadialVelocity && old.rangeRate != null)
+            predicted += old.rangeRate * dt / 1e6;
+        double angle = Math.abs(Math.IEEEremainder(old.lastBearingDeg - current.firstBearingDeg, 360));
+        // A radar centroid and the first visible part of a hull need not
+        // coincide. Allow up to one metre of lateral offset at that range
+        // only when the projected exit also agrees with the return image.
+        double angularSlack = projectedExit(old) && dt <= config.radarFreshUs
+                && centerDistance(old.predictedBox(), current.birthBox) <= old.filter.width()
+                ? Math.min(3, Math.toDegrees(Math.atan2(1, Math.max(1, old.lastRangeM)))) : 0;
+        return Math.abs(predicted-current.firstRange) <= 2.5 && angle <= Math.min(12, 4 + 3*dt/1e6 + angularSlack)
+                && (old.rangeRate == null || current.firstRate == null || Math.abs(old.rangeRate-current.firstRate)<=2);
     }
 
     private boolean hasRadarBridge(Track old, Track current) {
@@ -2174,11 +3146,20 @@ final class FusionEngine implements Serializable {
         addDependency(changedDependencies, entities.resolve(trackId));
     }
 
+    static boolean waterSurfaceBox(DetectionBox box, int width, int height, FusionConfig cfg) {
+        if (!cfg.liveIdentityTracking || width <= 0 || height <= 0) return true;
+        if (cfg.minWaterlineBottomRatio > 0 && box.y2() < cfg.minWaterlineBottomRatio * height) return false;
+        boolean bottomCorner = box.y2() >= height - 4 && (box.x1() <= 4 || box.x2() >= width - 4);
+        return !(cfg.liveRejectLargeCornerBoxes && bottomCorner && box.confidence() < .75
+                && boxArea(box) > .12 * width * height);
+    }
+
     private List<DetectionBox> distinctBoxes(List<DetectionBox> boxes) {
         var unique = new ArrayList<DetectionBox>();
         boxes.stream().filter(box -> box.confidence() >= config.detectionConfidence && box.x2() > box.x1() && box.y2() > box.y1()
                         && Double.isFinite(box.x1()) && Double.isFinite(box.x2())
-                        && Double.isFinite(box.y1()) && Double.isFinite(box.y2()))
+                        && Double.isFinite(box.y1()) && Double.isFinite(box.y2())
+                        && waterSurfaceBox(box, imageWidthPx, imageHeightPx, config))
                 .sorted(java.util.Comparator.comparingDouble(DetectionBox::confidence).reversed()).forEach(box -> {
                     if (unique.stream().noneMatch(other -> box.classId() == other.classId() && iou(box, other) >= 0.98)) unique.add(box);
                 });
@@ -2214,6 +3195,62 @@ final class FusionEngine implements Serializable {
                 && (other.filter.rangeM() == null || radarInnovation(other, cluster)));
     }
 
+    private boolean radarAnchorFresh(Track t, long now) {
+        return t.projectedRadarUs != null && t.projectedRadarUs > t.lastDetectionUs
+                && now - t.projectedRadarUs <= Math.min(config.radarFreshUs, 350_000)
+                && now - t.lastDetectionUs <= config.visionHoldMaxUs
+                && phase(t) == TrackPhase.CONFIRMED && entities.operatorNumber(t.id) > 0 && trust(t, false, now);
+    }
+
+    // Reuse the last measured radar-to-box offset. Do not create visual hits,
+    // crops or camera velocity samples from radar-only observations.
+    private void projectRadar(Track t, RadarBoxClusterer.Cluster c, long time) {
+        if (t.radarOffsetU == null || t.radarOffsetV == null || c.u() == null || c.v() == null
+                || phase(t) != TrackPhase.CONFIRMED || entities.operatorNumber(t.id) == 0
+                || time - t.lastDetectionUs > config.visionHoldMaxUs
+                || Math.abs(time - c.radarSweepTimeUs()) > Math.min(config.radarFreshUs, 350_000)
+                || projectionResidual(t,c) > Math.min(config.radarProjectionGatePx, Math.max(30, t.filter.width()))) return;
+        double x = c.u() - t.radarOffsetU, y = c.v() - t.radarOffsetV;
+        if (!(x >= 0 && x < imageWidthPx && y >= 0 && y < imageHeightPx)) return;
+        // A radar centroid can jump along the hull. During short image gaps keep
+        // its range, but do not feed a spurious image displacement back into velocity.
+        if (time - t.lastDetectionUs <= 200_000
+                || time - t.lastDetectionUs <= coastDurationUs()
+                && Math.abs(y - centerY(t.lastBox)) > Math.max(8, .35 * t.filter.height())) return;
+        double w = t.filter.width()/2, h = t.filter.height()/2;
+        t.filter.observeBox(new DetectionBox(x-w, y-h, x+w, y+h, 1, -1, "radar-projection"), .25);
+        t.projectedRadarUs = c.radarSweepTimeUs();
+    }
+
+    // Keep a short image-space prediction separate from the Kalman state used
+    // for radar association. Predictions never become measurements or crops.
+    private DetectionBox predictedView(Track track, long time) {
+        long gap = time - track.lastDetectionUs;
+        if (!config.liveIdentityTracking || gap <= 0 || gap > coastDurationUs()) return track.predictedBox();
+        DetectionBox b = track.lastBox;
+        double dx = 0, dy = 0;
+        if (track.missed == 0 && track.previousBox != null && track.previousDetectionUs != null) {
+            long dt = track.lastDetectionUs - track.previousDetectionUs;
+            if (dt > 0 && dt <= 500_000) {
+                // During planned skips propagate measured horizontal motion for at
+                // most two sampling intervals. Vertically favour the last waterline.
+                double seconds = Math.min(gap, Math.min(2 * dt, 200_000L)) / 1_000_000d;
+                double vx = (centerX(b) - centerX(track.previousBox)) * 1_000_000 / dt;
+                double vy = (centerY(b) - centerY(track.previousBox)) * 1_000_000 / dt;
+                double cap = config.maxImageSpeedPxPerSecond;
+                dx = Math.max(-cap, Math.min(cap, vx)) * seconds;
+                dy = Math.max(-cap, Math.min(cap, vy)) * seconds * .15;
+            }
+        } else if (track.missed > 0) {
+            // After a real miss, limit inertia rather than integrating an old pan
+            // through the entire occlusion. Longer radar-only holds use the filter.
+            double xCap = (b.x2()-b.x1()) * .40, yCap = (b.y2()-b.y1()) * .25;
+            dx = Math.max(-xCap, Math.min(xCap, track.filter.centerX()-centerX(b)));
+            dy = Math.max(-yCap, Math.min(yCap, track.filter.centerY()-centerY(b)));
+        }
+        return new DetectionBox(b.x1()+dx, b.y1()+dy, b.x2()+dx, b.y2()+dy, 0, -1, "prediction");
+    }
+
     private boolean coastRadar(Track track, Observation observation) {
         return track.lastRadarSweepTime != null && observation.cluster() != null && observation.cluster().valid(config)
                 && observation.conflict() == null && trust(track, false, observation.cluster().radarSweepTimeUs());
@@ -2226,11 +3263,16 @@ final class FusionEngine implements Serializable {
         return trust == null || time < trust.fromUs() || time >= trust.untilUs() || trust.score() >= config.modalityTrustFloor;
     }
 
+    private boolean riskEligible(RadarBoxClusterer.Cluster cluster) {
+        return cluster != null && (!config.liveConfirmedAlertsOnly || cluster.backgroundProbability() == null
+                || cluster.backgroundProbability() < .5);
+    }
+
     /** Safety may use a distinct near return inside one unambiguous observed vessel box. */
     private RadarBoxClusterer.Cluster riskEvidenceCluster(Track track, Observation observation,
             List<Observation> scene, Long sweepTime, long time, boolean vision, boolean trusted) {
-        if (sweepTime == null) return null;
-        var selected = trusted ? observation.cluster() : null;
+        if (sweepTime == null || config.liveConfirmedAlertsOnly && phase(track) != TrackPhase.CONFIRMED) return null;
+        var selected = trusted && riskEligible(observation.cluster()) ? observation.cluster() : null;
         if (!vision || !trust(track, false, sweepTime)
                 || selected != null && selected.rangeM() < config.redAlertRangeM) return selected;
         var near = observation.candidates().stream()
@@ -2245,7 +3287,7 @@ final class FusionEngine implements Serializable {
     }
 
     private boolean nearInside(RadarBoxClusterer.Cluster cluster, DetectionBox box, long sweepTime) {
-        return cluster.valid(config) && cluster.radarSweepTimeUs() == sweepTime
+        return riskEligible(cluster) && cluster.valid(config) && cluster.radarSweepTimeUs() == sweepTime
                 && cluster.rangeM() < config.redAlertRangeM && cluster.u() != null && cluster.v() != null
                 && inside(box, cluster.u(), cluster.v());
     }
@@ -2272,11 +3314,14 @@ final class FusionEngine implements Serializable {
             audit(outputs, time, "RELINK_EVIDENCE", "REJECTED", "visual_bridge_radar_contradiction",
                     radarStatus, track.id, null, List.copyOf(track.candidates.keySet()), Map.of(), Map.of());
         if (vision) {
+            track.projectedRadarUs = null;
             track.visionMeasurements++;
-            track.vision.record(time, config.visionFreshUs);
+            track.vision.record(time, config.liveIdentityTracking && track.missed == 0
+                    ? Math.max(coastDurationUs(), config.visionFreshUs) : config.visionFreshUs);
             track.lastVisionUs = time;
             entities.observe(track.id, time, paired.frame().frameRef());
-        } else if (track.lastVisionUs == null || time - track.lastVisionUs > config.visionFreshUs) {
+        } else if (track.lastVisionUs == null || time - track.lastVisionUs > config.visionFreshUs
+                && !(config.liveIdentityTracking && track.missed == 0 && time - track.lastVisionUs <= coastDurationUs())) {
             track.vision.interrupt();
         }
         Long priorSweep = track.lastRadarSweepTime;
@@ -2287,6 +3332,7 @@ final class FusionEngine implements Serializable {
                     track.firstRadarUs = sweepTime;
                     track.firstRange = cluster.rangeM();
                     track.firstRate = radialSpeed(cluster);
+                    track.firstBearingDeg = cluster.bearingDeg();
                 }
                 track.radar.record(sweepTime, config.radarFreshUs);
                 track.lastRadarSweepTime = sweepTime;
@@ -2302,6 +3348,7 @@ final class FusionEngine implements Serializable {
                     track.radarOffsetU = cluster.u() - centerX(observation.box());
                     track.radarOffsetV = cluster.v() - centerY(observation.box());
                 } else {
+                    if (config.liveIdentityTracking && !vision) projectRadar(track, cluster, time);
                     entities.observe(track.id, time, null);
                 }
             }
@@ -2312,11 +3359,48 @@ final class FusionEngine implements Serializable {
         }
         boolean recentRadar = track.lastRadarSweepTime != null && time - track.lastRadarSweepTime <= config.radarFreshUs && trust(track, false, time) && observation.conflict() == null;
         boolean corroborated = vision && recentRadar && track.vision.corroborated(config);
+        boolean sampledAndCorroborated = config.liveIdentityTracking && corroborated
+                && detectionCadenceUs > 0 && frameCadenceUs > 0 && detectionCadenceUs >= 3 * frameCadenceUs / 2
+                && track.lastRadarSweepTime >= track.vision.first - config.pairingWindowUs
+                && track.candidates.isEmpty();
+        boolean visionReady = config.liveVisualChecks ? track.vision.ready(config)
+                : track.vision.count >= config.admissionMinObservations;
+        // Confirm a provisional *track* early to bind the two images. This does
+        // not grant a public number or authorize a merge.
+        var hypothesis = track.hypothesis;
+        boolean returning = config.liveIdentityTracking && config.liveVisualChecks && vision
+                && observation.conflict() == null && track.vision.corroborated(config)
+                && hypothesis != null && !hypothesis.terminal() && !hypothesis.hadCompetition
+                && !hypothesis.competing() && hypothesis.candidates.size() == 1
+                && entities.operatorNumber(hypothesis.candidates.get(0)) > 0;
         boolean newlyConfirmed = phase(track) == TrackPhase.TENTATIVE
-                && (corroborated || track.vision.ready(config) || track.radar.ready(config))
-                && !partialReturnAwaitingEvidence(track, time);
+                && (config.liveIdentityTracking ? returning || sampledAndCorroborated || vision && visionReady
+                        : corroborated || track.vision.ready(config) || track.radar.ready(config))
+                && (returning || !partialReturnAwaitingEvidence(track, time));
+        String reuse = newlyConfirmed && config.liveIdentityTracking && !returning
+                ? isolatedReturn(track, time, competingObservations.size(), paired.frame().frameRef(), false, 0) : null;
+        if (newlyConfirmed && !returning && config.liveIdentityTracking && config.liveIdentityMediaRoot != null
+                && reuse == null && !track.candidates.isEmpty()
+                && time - entities.tracklet(track.id).firstUs() < Math.min(config.liveVisualChecks ? 800_000 : 1_200_000, config.liveIdentityWaitUs)
+                && (track.visionMeasurements < 8 || time - entities.tracklet(track.id).firstUs() < 750_000
+                    || track.candidates.keySet().stream()
+                    .map(live::get).filter(Objects::nonNull).anyMatch(t -> t.missed > 0
+                        && t.lastDetectionUs < entities.tracklet(track.id).firstUs()))) {
+            // A just-reappearing crop is often truncated by the image edge. Give the
+            // single-track test additional views, including time for an old coast to retire.
+            newlyConfirmed = false;
+        }
         if (newlyConfirmed) {
-            String entity = entities.confirm(track.id, null, false);
+            track.returnViews = null;
+            String entity = entities.confirm(track.id, reuse, false);
+            if (reuse != null) {
+                dormant.remove(entity);
+                track.candidates.clear();
+                track.dormantCandidate = null;
+                track.hypothesis = null;
+                audit(outputs, time, "DORMANT_POOL", "REACTIVATED", "unique_consistent_return",
+                        null, track.id, null, List.of(entity), Map.of(), Map.of());
+            }
             changedDependencies.add(track.id);
             changedDependencies.add(entity);
             if (!track.candidates.isEmpty()) track.pendingRiskAlias = true;
@@ -2327,8 +3411,10 @@ final class FusionEngine implements Serializable {
                     publishRiskOpen(track, episode, time, paired.emittedAtUs(), "IDENTITY_ALIAS", outputs);
             }
         }
-        if (vision && phase(track) == TrackPhase.CONFIRMED && entities.operatorNumber(track.id) == 0
-                && (track.visionMeasurements >= 3 || corroborated && track.candidates.isEmpty())
+        if (vision && observation.box() != null && phase(track) == TrackPhase.CONFIRMED && entities.operatorNumber(track.id) == 0
+                && (config.liveIdentityTracking ? sampledAndCorroborated || track.visionMeasurements >= config.admissionMinObservations
+                        : track.visionMeasurements >= 3 || corroborated && track.candidates.isEmpty())
+                && (!config.liveIdentityTracking || clearPublicView(track))
                 && !awaitingOperatorNumber(track, time)) entities.assignOperatorNumber(track.id);
         boolean conflict = vision && valid && observation.conflict() != null;
         updateModality(track, time, vision, trusted, conflict);
@@ -2343,7 +3429,13 @@ final class FusionEngine implements Serializable {
                         detected ? Long.valueOf(time) : lastVision,
                         ageUs(time, detected ? Long.valueOf(time) : lastVision),
                         detected ? observation.box().confidence() : null,
-                        vision ? null : detected ? "vision_untrusted" : "no_detection"),
+                        vision ? null : detected ? "vision_untrusted"
+                                : config.liveIdentityTracking && paired.detection() != null
+                                && "skipped".equals(paired.detection().status()) ? switch (Objects.toString(paired.detection().backend(), "")) {
+                                    case "live-reorder-timeout" -> "reorder_timeout";
+                                    case "live-admission-coast" -> "admission_coast";
+                                    default -> "planned_coast";
+                                } : "no_detection"),
                 new ObservationCoverage.SensorObservation(radarObserved, freshSweep,
                         radarObserved ? sweepTime : lastRadar,
                         ageUs(time, radarObserved ? sweepTime : lastRadar),
@@ -2362,9 +3454,11 @@ final class FusionEngine implements Serializable {
             emitTransition(track, machine, machine.observe(riskTime, sweepTime, riskCluster,
                             risingRisk(track, time), true, clearSupported),
                     time, paired.emittedAtUs(), outputs);
-        } else if (machine != null && !coverage.radar().usable()) {
+        } else if (machine != null && (!coverage.radar().usable()
+                || config.liveConfirmedAlertsOnly && riskCluster == null)) {
             // Gaps never count as clear sweeps. A duplicate sweep cannot consume a second observation.
-            if (sweepTime != null && !trusted) machine.observe(time, sweepTime, null, false, false);
+            if (sweepTime != null && (!trusted || config.liveConfirmedAlertsOnly && riskCluster == null))
+                machine.observe(time, sweepTime, null, false, false);
             coastAlert(track, time, paired.emittedAtUs(), interval(track, time) != null || conflict, coverage, outputs);
         }
         TrackState snapshot = snapshot(track, time, sweepTime);
@@ -2383,15 +3477,22 @@ final class FusionEngine implements Serializable {
                 track.filter.rangeVarianceM2());
         var measuredBox = measured == null ? null : new BoxEstimate(measured, time, time,
                 track.filter.covarianceX(), track.filter.covarianceY(), true);
-        var prediction = new DetectionBox(track.filter.centerX() - track.filter.width()/2, track.filter.centerY() - track.filter.height()/2,
-                track.filter.centerX() + track.filter.width()/2, track.filter.centerY() + track.filter.height()/2, 0, -1, "prediction");
+        var prediction = predictedView(track, time);
         long predictedUntil = lastSupport(track) + coastDurationUs();
         if (measured == null) {
             // Publish kinematics and sensor state after the image prediction becomes stale.
-            long visibleUs = Math.max(trusted ? 240_000 : 125_000,
+            long visibleUs = config.liveIdentityTracking ? coastDurationUs() : Math.max(trusted ? 240_000 : 125_000,
                     frameCadenceUs > 100_000 ? coastDurationUs() : 2 * frameCadenceUs);
+            if (config.liveIdentityTracking && radarAnchorFresh(track, time))
+                visibleUs = config.visionHoldMaxUs;
             predictedUntil = Math.min(predictedUntil, track.lastDetectionUs + visibleUs);
-            if (phase(track) == TrackPhase.TENTATIVE || centerX(prediction) < 0
+            if (phase(track) == TrackPhase.TENTATIVE) {
+                boolean intentional = config.liveIdentityTracking && track.missed == 0
+                        && track.vision.count >= 2 && paired.detection() != null
+                        && "skipped".equals(paired.detection().status());
+                predictedUntil = intentional ? Math.min(predictedUntil, track.lastDetectionUs + 200_000) : time - 1;
+            }
+            if (centerX(prediction) < 0
                     || centerX(prediction) >= imageWidthPx || centerY(prediction) < 0
                     || centerY(prediction) >= imageHeightPx) predictedUntil = time - 1;
         }
@@ -2416,8 +3517,11 @@ final class FusionEngine implements Serializable {
         }
         snapshots.add(new FrameTracks.Observation(snapshot, legacyBox, cluster, radarStatus, authoritative,
                 explanation, radarPrediction));
+        // A predicted box is useful on the overlay, but cannot be used as
+        // an observed crop. Planned skips intentionally leave missedFrames at 0.
         var evidence = new EvidenceRingBuffer.Evidence(snapshot, trusted ? cluster : null,
-                paired.frame().frameRef(), paired.frame().frameIndex(), observation.box(), radarStatus,
+                paired.frame().frameRef(), paired.frame().frameIndex(),
+                config.liveIdentityTracking ? measured : observation.box(), radarStatus,
                 machine != null && machine.active());
         EvidenceRingBuffer.nodeCache().append(evidenceKey(), evidence, config);
         if (measured != null && evidence.frameRef() != null)
@@ -2437,12 +3541,296 @@ final class FusionEngine implements Serializable {
                 && !contradictoryBridgeRadar(prior, track);
     }
 
+    /**
+     * Continuation before the new fragment owns a public identity. Never merge
+     * two established roots here. A contested return must use the
+     * version-checked review path, even if only one rival is still visible.
+     */
+    private String isolatedReturn(Track track, long time, int observations, String ref, boolean reviewing,
+                                  double measuredScale) {
+        var h = track.hypothesis;
+        if (observations != 1 || track.competitionAtBirth || track.ambiguousRelink
+                || h != null && (h.hadCompetition || h.competing() || h.terminal())
+                || !reviewing && track.relinkSamplesSubmitted != 0) return null;
+        // Several fragments may already have been joined by a previous review.
+        // Only the most recent fragment of a single uncontested entity can be reused.
+        Track old = null;
+        for (var candidate : track.candidates.values()) {
+            var prior = retired.get(candidate.id());
+            if (prior == null || phase(prior) != TrackPhase.RETIRED || time >= memoryExpiresAt(prior)) continue;
+            if (entities.operatorNumber(prior.id) <= 0 && prior.identityWitnesses != null
+                    && !prior.identityWitnesses.isEmpty() && track.identityWitnesses != null
+                    && track.identityWitnesses.containsAll(prior.identityWitnesses)) continue;
+            // Retiring a coast may publish an alert update after nomination.
+            // Use the same identity-version fence as the review authority.
+            if (candidate.version() < prior.lastIdentityRevision || candidate.version() > prior.revision
+                    || entities.operatorNumber(prior.id) <= 0
+                    || prior.visionMeasurements < config.admissionMinObservations) return null;
+            if (old != null && !Objects.equals(entities.resolve(prior.id), entities.resolve(old.id))) return null;
+            if (old == null || prior.lastDetectionUs > old.lastDetectionUs) old = prior;
+        }
+        if (old == null) return null;
+        String root = entities.resolve(old.id);
+        long born = entities.tracklet(track.id).firstUs();
+        long gap = born - old.lastDetectionUs;
+        if (config.liveVisualChecks && (track.candidates.size() != 1
+                || track.hypothesis != null && (track.hypothesis.hadCompetition || track.hypothesis.competing())))
+            return null;
+        if (gap <= 0 || gap > 5_000_000 || time >= memoryExpiresAt(old)
+                || !dormant.contains(root) || contradictoryBridgeRadar(old, track)
+                || edgeReturnContradiction(old, track, born) || hasConflictingRelinkClaim(track, old, root)
+                || live.values().stream().anyMatch(t -> t != track && (root.equals(entities.resolve(t.id))
+                    || nearby(t.lastBox, track.birthBox) || nearby(t.predictedBox(), track.lastBox)))) return null;
+        for (var pair : entities.cannotLinks()) {
+            if (track.id.equals(pair.firstTrackletId()) && root.equals(entities.resolve(pair.secondTrackletId()))
+                    || track.id.equals(pair.secondTrackletId()) && root.equals(entities.resolve(pair.firstTrackletId())))
+                return null;
+        }
+        if (track.visionMeasurements >= config.admissionMinObservations && isolatedRadarReturn(old,track))
+            return root;
+        // Require two-sided geometry, including the camera translation accumulated
+        // while the old fragment was asleep. Do not use an extrapolated box alone.
+        var a = old.lastBox;
+        var b = track.birthBox;
+        boolean edge = sameSideReturn(old, track, gap);
+        // A single broadened detection at disappearance often includes the wake
+        // or background. Keep the measured position but estimate the extent from
+        // neighbouring detections on that same fragment.
+        DetectionBox size = representativeExtent(old);
+        double w = a.x2() - a.x1(), height = a.y2() - a.y1();
+        if (w <= 0 || height <= 0 || Math.min(a.confidence(), b.confidence()) < .30) return null;
+        // During a camera turn the apparent beam can change much faster than the
+        // hull height. Only widen this gate after a real takeover, for an
+        // uncontested return with multiple observations and motion back inwards.
+        double side=Math.signum(centerX(a)-imageWidthPx*.5);
+        boolean turningReturn=protecting(old.id,time) && track.visionMeasurements>=3
+                && gap>config.trackletCoastUs && old.previousBox!=null
+                && recovering.keySet().stream().allMatch(id -> root.equals(entities.resolve(id)))
+                && Math.abs(centerX(a)-imageWidthPx*.5) > .32*imageWidthPx
+                && (centerX(a)-centerX(old.previousBox))*side>0
+                && (centerX(b)-centerX(track.lastBox))*side>.1*w
+                && Math.abs(centerY(a)-centerY(b))<height
+                && Math.abs(centerY(a)-centerY(track.lastBox))<1.25*height;
+        boolean widened=false;
+        if (!reviewing) {
+            if (track.lastIdentityComparisonUs > 0 && time-track.lastIdentityComparisonUs < 100_000)
+                return null;
+            track.lastIdentityComparisonUs = time;
+        }
+        boolean pan = !edge && gap <= 1_000_000 && config.liveIdentityMediaRoot != null
+                && track.measuredKeyframes != null && !track.measuredKeyframes.isEmpty()
+                && track.measuredKeyframes.getFirst().track().eventTimeUs() == born
+                && LiveHullAppearance.pan(config.liveIdentityMediaRoot,old.lastMeasuredRef,a,
+                    track.measuredKeyframes.getFirst().frameRef(),b);
+        for (var box : List.of(b, track.lastBox)) {
+            double dw = (box.x2() - box.x1()) / (size.x2()-size.x1());
+            double dh = (box.y2() - box.y1()) / (size.y2()-size.y1());
+            if (edge && dh > .66 && dh < 1.55 && dw > .28 && dw < 3.5) continue;
+            // Allow for rounding / jitter of the short side on small distant hulls.
+            double heightSlack = Math.min(.10, 4 / (size.y2()-size.y1()));
+            if (!(dw > .65 && dw < 1.55 && dh > .65-heightSlack && dh < 1.55+heightSlack
+                    && Math.abs(Math.log(dw/dh)) < .4)) {
+                if (!turningReturn || !(dh>.65 && dh<1.45 && dw>.45 && dw<1.75)) return null;
+                widened=true;
+            }
+        }
+        var before = ImageMotion.egoOffsetAt(old.imageSamples, old.lastDetectionUs);
+        var after = track.offsetAt(born);
+        double x = centerX(b) - centerX(a) - (after[0] - before[0]);
+        double y = centerY(b) - centerY(a) - (after[1] - before[1]);
+        boolean close = Math.hypot(x / w, y / height) < .55;
+        boolean consistentMotion = ImageMotion.bridge(old.imageSamples, track.imageSamples, b, born);
+        boolean radar = hasRadarBridge(old, track);
+        if (!config.liveVisualChecks && !widened && radar && (close || gap <= 900_000 && consistentMotion)) return root;
+        boolean moving = gap <= 1_500_000 && acrossGapMotion(old, track, born, gap, w, height);
+        if (config.liveIdentityMediaRoot == null) return null;
+        if (!pan && (Math.abs(x) > Math.max(2*w, gap*config.maxImageSpeedPxPerSecond/1e6)
+                || Math.abs(y) > 1.6*height)) return null;
+        // A clipped or blurred fragment may be the most recent one. Use the
+        // gallery of the same canonical vessel, never that of a pending alias.
+        var gallery = new ArrayList<EvidenceRingBuffer.Evidence>();
+        if (old.spacedKeyframes != null) gallery.addAll(old.spacedKeyframes);
+        if (old.representativeKeyframes != null) gallery.addAll(old.representativeKeyframes);
+        for (var fragment : retired.values()) {
+            if (fragment != old && fragment.lastDetectionUs < born && time < memoryExpiresAt(fragment)
+                    && root.equals(entities.resolve(fragment.id))) {
+                if (fragment.representativeKeyframes != null) gallery.addAll(fragment.representativeKeyframes);
+                if (fragment.spacedKeyframes != null) gallery.addAll(fragment.spacedKeyframes);
+            }
+        }
+        // Include historical views at a comparable scale. Sorting by area alone
+        // over-represents the same broadside view after the camera turns.
+        gallery.sort(Comparator.comparingDouble((EvidenceRingBuffer.Evidence e) -> {
+            var box=e.bbox();
+            double scale=Math.abs(Math.log(Math.max(1,boxArea(box))/Math.max(1,boxArea(track.lastBox))));
+            return EvidenceBundle.cropGeometry(box,imageWidthPx,imageHeightPx)/(1+scale);
+        }).reversed());
+        // Keep recent views as well as high-quality broadside crops. Old fragments of
+        // this canonical identity often show a very different viewing angle.
+        if (old.measuredKeyframes != null) {
+            var newest = old.measuredKeyframes.descendingIterator();
+            for (int i=0; i<4 && newest.hasNext(); i++) gallery.add(i, newest.next());
+        }
+        if (track.returnViews == null) track.returnViews = new LiveHullAppearance.Views();
+        if (config.liveVisualChecks) {
+            if (widened) return null;
+            if (reviewing && measuredScale >= .85) return root;
+            if ((close || consistentMotion || moving || edge || pan)
+                    && LiveHullAppearance.strongReturn(track.returnViews, config.liveIdentityMediaRoot,
+                        gallery, track.measuredKeyframes, ref, track.lastBox)) return root;
+            // Require three distinct views when individual crops are blurred.
+            if (gap <= config.visionHoldMaxUs && track.visionMeasurements >= 3
+                    && (close || consistentMotion || moving || edge || pan || radar)
+                    && LiveHullAppearance.supportsTurn(track.returnViews, config.liveIdentityMediaRoot,
+                        gallery, track.measuredKeyframes, ref, track.lastBox)) return root;
+            // With sparse observations a single sweep at the tail of a coast
+            // may not describe the hull. Require independent measured views.
+            if (gap <= 3_500_000 && track.visionMeasurements >= 3
+                    && Math.abs(x) <= 3*w && Math.abs(y) <= height
+                    && LiveHullAppearance.supports(track.returnViews, config.liveIdentityMediaRoot,
+                        gallery, track.measuredKeyframes, ref, track.lastBox,false,false,true)) return root;
+            return null;
+        }
+        if (widened) {
+            // Do not let relaxed geometry alone establish identity.
+            return LiveHullAppearance.supportsTurn(track.returnViews,config.liveIdentityMediaRoot,gallery,
+                    track.measuredKeyframes,ref,track.lastBox) ? root : null;
+        }
+        return LiveHullAppearance.supports(track.returnViews, config.liveIdentityMediaRoot, gallery,
+                track.measuredKeyframes, ref, track.lastBox, moving || edge || pan, moving && pan,
+                gap <= 3_500_000 && Math.abs(x) <= 3*w && Math.abs(y) <= height) ? root : null;
+    }
+
+    private boolean clearPublicView(Track track) {
+        var box = track.lastBox;
+        // A large crop truncated at two image borders can be a partial detection
+        // of the camera platform. Keep tracking and reporting risk until stable.
+        boolean corner = (box.x1() <= 2 || box.x2() >= imageWidthPx-2)
+                && (box.y1() <= 2 || box.y2() >= imageHeightPx-2);
+        return !corner || boxArea(box) < .10*imageWidthPx*imageHeightPx
+                || track.radar.ready(config) || track.vision.count >= 6;
+    }
+
+    private static DetectionBox representativeExtent(Track track) {
+        var last = track.lastBox;
+        if (track.imageSamples == null || track.imageSamples.size()<4) return last;
+        var recent = track.imageSamples.stream().filter(s -> track.lastDetectionUs-s.time()<=1_000_000)
+                .map(ImageMotion.Sample::box).sorted(Comparator.comparingDouble(b -> b.x2()-b.x1())).toList();
+        if (recent.size()<4) return last;
+        var typical = recent.get(recent.size()/2);
+        return last.x2()-last.x1() > 1.6*(typical.x2()-typical.x1()) ? typical : last;
+    }
+
+    // An edge crossing can clip the width without changing the hull's height.
+    // This supplies motion evidence only. A visual match or radar is still required.
+    private boolean sameSideReturn(Track old, Track current, long gap) {
+        if (gap > 2_000_000 || old.previousBox == null || imageWidthPx <= 0) return false;
+        var exit = old.lastBox;
+        var entry = current.birthBox;
+        double margin = Math.min(imageWidthPx * .05, Math.max(12, (exit.x2()-exit.x1()) * .65));
+        // With sparse sampling the first complete hull can be a full sample
+        // inside the image. Back-project one measured step only for a clipped exit.
+        double inwardStep = 0;
+        if (current.imageSamples != null && current.imageSamples.size() >= 2) {
+            var samples = current.imageSamples.iterator();
+            var first = samples.next();
+            var second = samples.next();
+            if (first.time() == entities.tracklet(current.id).firstUs()
+                    && second.time()-first.time() <= MAX_VISUAL_CHAIN_US)
+                inwardStep = centerX(second.box())-centerX(first.box());
+        }
+        double allowance = Math.min(.06*imageWidthPx, Math.min(entry.x2()-entry.x1(),Math.abs(inwardStep)));
+        boolean left = exit.x1() <= margin && (entry.x1() <= margin
+                || exit.x1() <= 2 && inwardStep > 0 && entry.x1() <= allowance);
+        boolean right = exit.x2() >= imageWidthPx-margin && (entry.x2() >= imageWidthPx-margin
+                || exit.x2() >= imageWidthPx-2 && inwardStep < 0 && entry.x2() >= imageWidthPx-allowance);
+        if (left == right) return false;
+        double sign = right ? 1 : -1;
+        double h = Math.max(exit.y2()-exit.y1(),entry.y2()-entry.y1());
+        return (centerX(exit)-centerX(old.previousBox))*sign > .08*h
+                && (centerX(entry)-centerX(current.lastBox))*sign > .15*h
+                && Math.abs(centerY(entry)-centerY(exit)) < h;
+    }
+
+    private static boolean acrossGapMotion(Track old, Track current, long born, long gap, double w, double height) {
+        if (old.imageSamples == null || old.imageSamples.size() < 4 || current.imageSamples.size() < 3)
+            return false;
+        var last = old.imageSamples.getLast();
+        var first = current.imageSamples.getFirst();
+        if (first.time() != born || last.time() != old.lastDetectionUs) return false;
+        var previous = old.imageSamples.stream().filter(s -> last.time()-s.time() >= 350_000)
+                .reduce((a,b) -> b).orElse(null);
+        var next = current.imageSamples.stream().filter(s -> s.time()-born >= 160_000).findFirst().orElse(null);
+        if (previous == null || next == null) return false;
+        // Evaluate camera-compensated displacement on both sides of the gap.
+        double dx = centerX(first.box())-centerX(last.box())-first.egoOffsetX()+last.egoOffsetX();
+        double dy = centerY(first.box())-centerY(last.box())-first.egoOffsetY()+last.egoOffsetY();
+        double scale = (double)gap/(last.time()-previous.time());
+        double px = scale*(centerX(last.box())-centerX(previous.box())-last.egoOffsetX()+previous.egoOffsetX());
+        double py = scale*(centerY(last.box())-centerY(previous.box())-last.egoOffsetY()+previous.egoOffsetY());
+        scale = (double)gap/(next.time()-born);
+        double qx = scale*(centerX(next.box())-centerX(first.box())-next.egoOffsetX()+first.egoOffsetX());
+        double qy = scale*(centerY(next.box())-centerY(first.box())-next.egoOffsetY()+first.egoOffsetY());
+        double d = Math.hypot(dx,dy), q = Math.hypot(qx,qy);
+        return d >= .6*w && Math.hypot((px-dx)/w,(py-dy)/height) < .72
+                && q > .35*d && q < 2*d && (dx*qx+dy*qy) > .85*d*q;
+    }
+
     private boolean awaitingOperatorNumber(Track track, long time) {
         long birth = entities.tracklet(track.id).firstUs();
-        if (time - birth >= Math.min(config.relinkHardCapUs, config.relinkBaseUs)) return false;
         var h = track.hypothesis;
-        if (h != null && h.terminal()) return false;
         String root = entities.resolve(track.id);
+        if (config.liveIdentityTracking) {
+            if (track.identityWitnesses == null)
+                track.identityWitnesses = new LinkedHashSet<>(); // pre-upgrade state
+            for (String id : track.candidates.keySet()) {
+                Track old = tracked(id);
+                if (old == null || old.lastDetectionUs >= birth) continue;
+                if (entities.operatorNumber(id)>0) track.identityWitnesses.add(id);
+                // The birth shortlist is capped. A recent, still-unnumbered
+                // predecessor may join later. Carry its unresolved objection
+                // only, without reopening any expired identity or crop lease.
+                else if (config.liveVisualChecks && !track.competitionAtBirth
+                        && old.identityWitnesses != null
+                        && birth - old.lastDetectionUs <= Math.min(config.liveIdentityWaitUs, 5_000_000L)
+                        && measuredVisualFrames(old) >= config.admissionMinObservations
+                        && entities.resolve(id) != null && entities.canMerge(root, entities.resolve(id))
+                        && !contradictoryBridgeRadar(old,track) && !edgeReturnContradiction(old,track,birth)) {
+                    for (String witness : old.identityWitnesses) {
+                        String prior = entities.resolve(witness);
+                        if (prior != null && entities.operatorNumber(witness)>0 && entities.canMerge(entities.resolve(id),prior)
+                                && live.values().stream().noneMatch(other -> other.lastDetectionUs >= birth
+                                    && prior.equals(entities.resolve(other.id))))
+                            track.identityWitnesses.add(witness);
+                    }
+                }
+            }
+            if (reviewInFlight(track, time)) return true;
+            if (h != null && h.state == RelinkHypothesis.State.REJECTED) return false;
+            boolean historical = h != null && !h.terminal() && !h.candidates.isEmpty();
+            // The track admission clock cannot consume the review budget. A timeout
+            // ends the attempt, not the historical identity. A genuine differentiating
+            // observation below (e.g. two simultaneous owners) may still admit a ship.
+            if (historical && track.lastRelinkReviewUs == Long.MIN_VALUE
+                    && time - birth < Math.max(config.liveIdentityWaitUs, 2_000_000L)) return true;
+            if (!config.liveVisualChecks && !historical && time - birth >= config.liveIdentityWaitUs)
+                return false;
+            for (String id : track.identityWitnesses) {
+                String prior = entities.resolve(id);
+                if (prior == null || entities.operatorNumber(id)==0 || prior.equals(root)) continue;
+                if (track.unconfirmedRadarSplits != null && track.unconfirmedRadarSplits.getOrDefault(id,0L) != 0)
+                    return true;
+                if (!entities.canMerge(root,prior)) continue;
+                Track old = tracked(id);
+                if (old != null && (old.lastRadarSweepTime != null && track.firstRadarUs != null
+                        && track.firstRadarUs > old.lastRadarSweepTime && contradictoryBridgeRadar(old,track)
+                        || edgeReturnContradiction(old,track,birth))) continue;
+                return true;
+            }
+            return false;
+        }
+        if (time - birth >= Math.min(config.relinkHardCapUs, config.relinkBaseUs)) return false;
+        if (h != null && h.terminal()) return false;
         return track.candidates.keySet().stream().map(this::tracked).filter(Objects::nonNull)
                 .anyMatch(old -> measuredVisualFrames(old) >= 3 && old.lastDetectionUs < birth
                         && (h == null || h.candidates.contains(old.id))
@@ -2486,6 +3874,8 @@ final class FusionEngine implements Serializable {
         ModalityState next;
         if (phase(track) == TrackPhase.SUPPRESSED) next = ModalityState.SUPPRESSED;
         else if (conflict) next = ModalityState.CROSS_MODAL_CONFLICT;
+        else if (config.liveIdentityTracking && !vision && radar && radarAnchorFresh(track,time))
+            next = ModalityState.RADAR_SUSTAINED;
         else if (vReady && rReady && (vision || radar)) next = ModalityState.BIMODAL_CONFIRMED;
         else if (rReady && radar) next = ModalityState.RADAR_SUSTAINED;
         else if (vReady && vision) next = ModalityState.VISION_HOLD_ESTIMATE;
@@ -2563,6 +3953,7 @@ final class FusionEngine implements Serializable {
     }
 
     private void retryPending(Set<String> dependencies, long now, Outputs outputs) throws Exception {
+        if (pendingAuthority()) return;
         var readyDependencies = new LinkedHashSet<>(dependencies);
         var attempted = new LinkedHashSet<String>();
         var deferred = new LinkedHashSet<String>();
@@ -2715,6 +4106,55 @@ final class FusionEngine implements Serializable {
         for (int index : observation.cluster().pointIndices()) {
             if (index < raw.sweep().points().size()) raw.bound().add(index);
         }
+    }
+
+    private void inspectVessel(Track track, long time, Long sweepTime, Outputs outputs) throws Exception {
+        if (phase(track) != TrackPhase.CONFIRMED || track.lastVisionUs == null
+                || time - track.lastVisionUs > config.visionFreshUs || track.gates.isEmpty()) return;
+        String entity = entities.resolve(track.id);
+        if (entity == null) return;
+        Long previous = lastVisualInspection.get(entity);
+        if (previous != null && time - previous < INSPECTION_COOLDOWN_US) return;
+        var current = track.gates.peekLast();
+        boolean measured = "PASSED".equals(current.vision());
+        boolean radar = "PASSED".equals(current.radar());
+        String reason;
+        AnomalyEvent.Type type;
+        if (measured && ("PRESENT_CONFLICT".equals(current.radar())
+                || track.modality == ModalityState.CROSS_MODAL_CONFLICT)) {
+            reason = "cross_modal_conflict";
+            type = AnomalyEvent.Type.VISION_ONLY;
+        } else if (previous == null && measured && radar && track.lastRangeM != null
+                && track.lastRangeM > 0 && track.lastRangeM < 50) {
+            reason = "near_50m";
+            type = AnomalyEvent.Type.BOTH_SUPPORTED;
+        } else {
+            // A skipped image contributes neither a hit nor a miss. Do not
+            // count repeated pairings of the same radar sweep as new evidence.
+            int hits = 0, misses = 0;
+            var sweeps = new LinkedHashSet<Long>();
+            for (var it = track.gates.descendingIterator(); it.hasNext();) {
+                var gate = it.next();
+                if (time - gate.time() > config.visionFreshUs) break;
+                if (measured && "PASSED".equals(gate.radar())) break;
+                if ("MISSING".equals(gate.vision())) continue;
+                if (measured && "PASSED".equals(gate.vision())) hits++;
+                else if (!measured && "NO_RETURN".equals(gate.vision()) && "PASSED".equals(gate.radar())) {
+                    misses++;
+                    if (gate.sweepTime() != null) sweeps.add(gate.sweepTime());
+                } else break;
+            }
+            if (measured && !radar && hits >= 3) {
+                reason = "vision_only";
+                type = AnomalyEvent.Type.VISION_ONLY;
+            } else if (radar && misses >= 2 && sweeps.size() >= 2) {
+                reason = "radar_only";
+                type = AnomalyEvent.Type.RADAR_ONLY;
+            } else return;
+        }
+        lastVisualInspection.put(entity, time);
+        outputs.anomaly(windowed(track, time, type, "live_visual_" + reason, sweepTime, null,
+                track.revision, null, null, current.vision(), current.radar()));
     }
 
     private void emitQuadrant(Track track, long time, Long sweepTime, Outputs outputs) throws Exception {
@@ -2903,6 +4343,7 @@ final class FusionEngine implements Serializable {
         for (var entry : claims.entrySet()) {
             Track track = entry.getKey();
             var cluster = entry.getValue();
+            if (config.liveConfirmedAlertsOnly && (phase(track) != TrackPhase.CONFIRMED || !riskEligible(cluster))) continue;
             if (cluster.rangeM() >= config.redAlertRangeM || live.values().stream().anyMatch(other -> other != track
                     && (sharesReturn(cluster, claims.get(other)) || iou(track.predictedBox(), other.predictedBox()) >= .25
                     && (other.lastRadarSweepTime == null || other.filter.rangeVarianceAt(stamp) == null
@@ -2969,7 +4410,12 @@ final class FusionEngine implements Serializable {
             var fragment = entities.fragment(binding.targetId());
             if (fragment != null) observed.put("tracklet:" + fragment.trackletId(), fragment.trackletVersion());
         }
-        command.expectedEntityVersions().keySet().forEach(id -> observed.put("entity:" + id, entities.version(id)));
+        // A late reply can refer to a post-checkpoint entity that the replay did not create.
+        // Leave it absent so invariantRejection rejects the write and the audit stays null-free.
+        command.expectedEntityVersions().keySet().forEach(id -> {
+            Long version = entities.version(id);
+            if (version != null) observed.put("entity:" + id, version);
+        });
         return observed;
     }
 
@@ -3011,6 +4457,19 @@ final class FusionEngine implements Serializable {
     }
 
     private RevisionReceipt executeRevision(RevisionCommand command, String id, Outputs outputs) throws Exception {
+        if (isStructuralRevision(command) && !isAssessmentRevision(command) && !replayingAuthority
+                && (authorityBlocked!=null || pendingAuthority())) {
+            if (authorityBlocked!=null) {
+                if (!conflictReported) {
+                    conflictReported = true;
+                    authorityConflict(authorityBlocked, nextAuthority(), AUTHORITY_JSON.valueToTree(command));
+                }
+                return structuralRejection(command,"authority_quarantined");
+            }
+            return new RevisionReceipt(scenarioId,runId,command.clipId(),command.commandId(),command.targetId(),
+                    command.eventTimeUs(),latestFrameTimeUs,RevisionReceipt.WAITING,"authority_catchup",null,
+                    command.revisionId(),command.scope(),List.of(),Map.of(),Map.of(),command.evidenceRef(),command.rollbackOf(),false);
+        }
         var invariant = command.targetInvariant();
         if (invariant == null) return executeRevisionChecked(command, id, outputs);
         var observed = observedVersions(command);
@@ -3346,6 +4805,48 @@ final class FusionEngine implements Serializable {
     private record StructuralEdit(EntityRegistry.Change change, String operation, String root, String other,
                                   Set<String> members, String summary, TrackState track) {}
 
+    private boolean verifiedModelPair(RevisionCommand command, Track target, RelinkHypothesis h, Track old) {
+        if (!config.liveIdentityTracking || !config.liveVisualChecks || h == null || h.terminal()
+                || h.competing() || h.hadCompetition || old == null || target == null || target == old
+                || !h.candidates.equals(List.of(old.id)) || command.confidence() == null
+                || command.payload() == null || !command.payload().hasNonNull("relinkModelPair")
+                || command.sourceAnomaly() == null || command.sourceAnomaly().type() != AnomalyEvent.Type.OCCLUSION_RELINK
+                || command.payload().path("relinkUsablePairs").asInt() < 1
+                || !command.payload().path("relinkPhysicsFeasible").asBoolean()
+                || command.eventTimeUs() > latestFrameTimeUs
+                || latestFrameTimeUs - command.eventTimeUs() >= config.relinkReviewLeaseUs) return false;
+        JsonNode result = command.payload().path("relinkModelPair");
+        double confidence = result.path("confidence").asDouble(Double.NaN);
+        if (!"support".equals(result.path("verdict").asText()) || !result.path("confidence").isNumber()
+                || !(confidence >= config.liveSameVesselConfidence && confidence <= 1)
+                || confidence != command.confidence() || !result.path("visible_cues").isArray()
+                || result.path("visible_cues").isEmpty()) return false;
+        String query = result.path("query_frame").asText(), prior = result.path("candidate_frame").asText();
+        int delimiter = prior.lastIndexOf("/frame/");
+        if (delimiter <= 0 || !query.startsWith(target.id + "/frame/")) return false;
+        // The sharpest frozen crop may belong to a *previously merged* fragment.
+        // Never trust a frame reference just because the caller named a valid candidate.
+        Track owner = tracked(prior.substring(0, delimiter));
+        if (owner == null || owner == target || entities.tracklet(owner.id) == null
+                || entities.tracklet(target.id) == null || entities.tracklet(old.id) == null) return false;
+        if (owner != old && (phase(owner) != TrackPhase.RETIRED || entities.resolve(old.id) == null
+                || !entities.resolve(old.id).equals(entities.resolve(owner.id))
+                || owner.lastDetectionUs >= entities.tracklet(target.id).firstUs())) return false;
+        try {
+            String[] parts = prior.substring(delimiter + "/frame/".length()).split("/", -1);
+            String[] current = query.substring((target.id + "/frame/").length()).split("/", -1);
+            if (parts.length != 2 || current.length != 2
+                    || Integer.parseInt(parts[0]) < 0 || Integer.parseInt(current[0]) < 0) return false;
+            long q = Long.parseLong(current[1]);
+            long p = Long.parseLong(parts[1]);
+            return p >= entities.tracklet(owner.id).firstUs() && p <= owner.lastDetectionUs && p < q
+                    && q <= command.eventTimeUs()
+                    && q >= entities.tracklet(target.id).firstUs() && q <= target.lastDetectionUs;
+        } catch (NumberFormatException invalidFrame) {
+            return false;
+        }
+    }
+
     private boolean validAgentRelink(RevisionCommand command, Track target, RelinkHypothesis hypothesis,
                                      String survivor, String source) {
         if (target == null || hypothesis == null || hypothesis.terminal() || command.targetInvariant() == null
@@ -3356,6 +4857,19 @@ final class FusionEngine implements Serializable {
         var proposal = target.candidates.get(candidateId);
         Track old = tracked(candidateId);
         var evidence = command.payload();
+        if (evidence != null && evidence.path("measuredReturn").asBoolean(false)) {
+            if (!"live-measured-return-v1".equals(command.policyVersion()) || old == null || proposal == null
+                    || command.eventTimeUs() != latestFrameTimeUs || anomaly == null
+                    || !target.id.equals(anomaly.targetId()) || !old.id.equals(anomaly.candidateTrackId())
+                    || !survivor.equals(entities.resolve(old.id)) || !source.equals(entities.resolve(target.id))
+                    || !hypothesis.id.equals(evidence.path("hypothesisId").asText())
+                    || evidence.path("generation").asLong(-1) != hypothesis.generation
+                    || evidence.path("candidateGraphEpoch").asLong(-1) != hypothesis.candidateGraphEpoch
+                    || evidence.path("validUntil").asLong(-1) != hypothesis.validUntil) return false;
+            var proof = measuredReturn(target, old, latestFrameTimeUs);
+            return proof != null && proof.references().equals(command.evidenceRefs())
+                    && Double.compare(proof.similarity(),command.confidence()) == 0;
+        }
         double visual = payloadDouble(evidence, Double.NaN, "relinkVisualScore");
         double margin = payloadDouble(evidence, Double.NaN, "relinkVisualMargin");
         double physicsScore = payloadDouble(evidence, Double.NaN, "relinkPhysicsScore");
@@ -3378,14 +4892,21 @@ final class FusionEngine implements Serializable {
                 && evidence.path("relinkPhysicsFeasible").asBoolean(false)
                 && Double.isFinite(physicsScore) && physicsScore >= 0
                 && gapUs > 0 && gapUs <= config.maxOcclusionGapUs
-                && Double.isFinite(visual) && (visual >= config.relinkMinVisualSim
+                && Double.isFinite(visual) && (evidence.hasNonNull("relinkModelPair")
+                ? verifiedModelPair(command, target, hypothesis, old)
+                : evidence.path("relinkRadarVerified").asBoolean()
+                ? physicsScore >= .70 && phase(target) == TrackPhase.CONFIRMED
+                    && entities.operatorNumber(target.id) == 0 && isolatedRadarReturn(old,target)
+                    && target.missed == 0 && trust(target,false,latestFrameTimeUs)
+                    && live.values().stream().noneMatch(t -> t != target && t != old && nearby(t.lastBox,target.lastBox))
+                : (visual >= config.relinkMinVisualSim
                 || evidence.path("relinkStableUnique").asBoolean() && !hypothesis.competing()
                 && hypothesis.candidates.size() == 1 && config.supportsUniqueRelink(gapUs, physicsScore, visual,
                 evidence.path("relinkUsablePairs").asInt(), evidence.path("relinkSpread").asDouble(1)))
                 && config.supportsRelinkAge(gapUs, physicsScore, visual, evidence.path("relinkUsablePairs").asInt(),
                 evidence.path("relinkSpread").asDouble(1), old.lastRadarSweepTime != null && target.firstRadarUs != null
                         && Math.abs(old.lastDetectionUs - old.lastRadarSweepTime) <= config.radarFreshUs
-                        && target.firstRadarUs - entities.tracklet(target.id).firstUs() <= config.radarFreshUs)
+                        && target.firstRadarUs - entities.tracklet(target.id).firstUs() <= config.radarFreshUs))
                 && Double.isFinite(margin)
                 && margin >= (evidence.path("relinkJointMargin").asBoolean() ? .045 : config.relinkMinVisualMargin)
                 && !edgeReturnContradiction(old, target, entities.tracklet(target.id).firstUs())
@@ -3409,6 +4930,10 @@ final class FusionEngine implements Serializable {
 
     private RevisionReceipt applyStructuralRevision(RevisionCommand command, Outputs outputs) throws Exception {
         String id = revisionKey(command);
+        if (authority != null) {
+            lastAuthorityCommand = command;
+            lastAuthorityBirths = authorityBindings(command);
+        }
         var alertUpdates = new ArrayList<SlowSinkEvent>();
         long numberBefore = RevisionCommand.MERGE_ENTITY.equals(command.operation())
                 ? entities.highestOperatorNumber() : 0;
@@ -3462,7 +4987,8 @@ final class FusionEngine implements Serializable {
 
     private StructuralEdit mergeEntities(RevisionCommand command, String id, List<SlowSinkEvent> updates) {
         if (command.confidence() == null || !Double.isFinite(command.confidence())
-                || command.confidence() < config.mergeRevisionMinConfidence)
+                || command.confidence() < config.mergeRevisionMinConfidence
+                    && (command.payload() == null || !command.payload().hasNonNull("relinkModelPair")))
             throw new IllegalArgumentException("insufficient_confidence");
         String survivorId = firstId(payloadId(command, "survivorEntityId", "survivorId", "canonicalTrackId"),
                 command.canonicalTrackId(), command.targetId());
@@ -3479,6 +5005,9 @@ final class FusionEngine implements Serializable {
         if (!relink && target != null && !target.candidates.isEmpty())
             throw new IllegalArgumentException("authoritative_relink_required");
         Track historical = relink ? tracked(command.candidateTrackId()) : null;
+        if (command.payload() != null && command.payload().hasNonNull("relinkModelPair")
+                && (!relink || !verifiedModelPair(command, target, h, historical)))
+            throw new IllegalArgumentException("unverified_model_pair");
         if (relink && h != null && h.hadCompetition && (measuredVisualFrames(target) < 3
                 || historical != null && measuredVisualFrames(historical) < 3))
             throw new IllegalArgumentException("relink_insufficient_observed_frames");

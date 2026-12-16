@@ -10,7 +10,7 @@ import math
 import os
 import re
 import sys
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlsplit
@@ -18,7 +18,7 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 BACKEND = os.getenv('VISUAL_MODE', os.getenv('VISUAL_BACKEND', 'local_multicue'))
 ROOT = Path(os.environ['VISUAL_FRAME_ROOT']).resolve() if os.getenv('VISUAL_FRAME_ROOT') else None
@@ -443,6 +443,75 @@ def gallery_evidence(payload):
     return dict(status='ok', pairs=results)
 
 _VLM_SLOT = Lock()
+_LIVE_RELINK_SLOTS = BoundedSemaphore(2)  # Same upper bound as FusionConfig.slowConcurrency.
+_INSPECTION_SLOT = Lock()
+
+_INSPECTION_VALUES = {
+    'verdict': ('vessel', 'non_vessel', 'uncertain'),
+    'vessel_type': ('motorboat', 'cargo', 'passenger', 'fishing', 'other', 'unknown'),
+    'aspect': ('bow', 'stern', 'side', 'oblique', 'unknown'),
+    'visibility': ('clear', 'partial', 'insufficient'),
+    'risk_cue': ('visible_wake', 'occluded', 'none', 'unknown'),
+}
+
+
+def inspection_images(spec):
+    """Return the measured crop and its original scene, never an extrapolated box."""
+    source, box, *_ = roi(spec)
+    patch, _ = crop(source, box)
+    patch.thumbnail((384, 384))
+    with Image.open(BytesIO(source[2]) if source[0] == 'http' else source[1]) as src:
+        context = src.convert('RGB')
+    original = context.size
+    context.thumbnail((768, 432))
+    marked = [round(v * context.size[i % 2] / original[i % 2]) for i, v in enumerate(box)]
+    ImageDraw.Draw(context).rectangle(marked, outline=(255, 225, 0), width=2)
+    return [encoded_image(patch), encoded_image(context)]
+
+
+def inspect_vessel(payload):
+    start = perf_counter()
+    meta = payload['live_review']
+    reason = meta['reason']
+    if reason not in {'near_50m', 'cross_modal_conflict', 'vision_only', 'radar_only'}:
+        raise ValueError('unknown inspection reason')
+    model = os.getenv('VISUAL_VLM_MODEL') or os.getenv('VLM_MODEL') or 'qwen2.5vl:7b'
+    if BACKEND not in {'openai_vlm', 'vlm_hybrid'} or payload.get('model_version') != model:
+        return dict(status='model_unavailable')
+    timeout = min(8., max(0., float(payload['budget_ms']) / 1000))
+    if timeout <= 0 or not _INSPECTION_SLOT.acquire(blocking=False):
+        return dict(status='inspection_busy')
+    try:
+        # Keep the identity comparator available. This endpoint never issues a
+        # merge, suppression or navigation command, even on a confident verdict.
+        rubric = ('Inspect the measured crop and the same target outlined in yellow in the full scene. '
+                  'Decide whether it is a vessel or clutter and assess the visible evidence, vessel type, '
+                  'aspect and visible risk cue. Confidence is for that visual verdict only. '
+                  'If details are insufficient, choose uncertain and unknown. Do not infer motion, '
+                  'identity, safe distance or radar reliability from one image. Return compact JSON.')
+        if reason == 'radar_only':
+            rubric += ' This is the most recent earlier visual observation, not a current detection.'
+        properties = {k: {'enum': list(v)} for k, v in _INSPECTION_VALUES.items()}
+        properties['confidence'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
+        schema = dict(type='object', properties=properties, required=list(properties), additionalProperties=False)
+        content = [{'type': 'text', 'text': rubric}, *inspection_images(payload['query'])]
+        body = dict(model=model, messages=[dict(role='user', content=content)], temperature=0, max_tokens=96,
+                    response_format=dict(type='json_schema', json_schema=dict(
+                        name='vessel_inspection', strict=True, schema=schema)))
+        remaining = timeout - (perf_counter() - start)
+        if remaining <= 0:
+            return dict(status='timeout')
+        raw = embedded_completion(body, remaining, payload)
+        item = json.loads(json.loads(raw)['choices'][0]['message']['content'], object_pairs_hook=unique_keys)
+        if (not isinstance(item, dict) or set(item) != set(properties)
+                or any(item[k] not in choices for k, choices in _INSPECTION_VALUES.items())
+                or type(item['confidence']) not in (int, float) or not 0 <= item['confidence'] <= 1):
+            raise ValueError('invalid vessel inspection')
+        return item
+    except TimeoutError:
+        return dict(status='timeout')
+    finally:
+        _INSPECTION_SLOT.release()
 VERDICTS = {'support', 'contradict', 'uninformative'}
 REASONS = ('matching_visible_features', 'conflicting_visible_features',
            'insufficient_visible_detail', 'viewpoint_or_lighting_change', 'crop_quality_limits')
@@ -492,7 +561,7 @@ def parse_vlm_verdict(content, query_frame, candidate_frame):
                 raise ValueError('invalid confidence')
         if value['verdict'] == 'uninformative':
             value['confidence'] = None
-        elif not value['visible_cues'] or value['quality_flags']:
+        elif not value['visible_cues']:
             return uninformative('insufficient_visible_cues', query_frame, candidate_frame)
         return value
     except (ValueError, TypeError, OverflowError):
@@ -505,7 +574,12 @@ def structured_vlm(payload):
     if BACKEND not in {'openai_vlm', 'vlm_hybrid'}:
         return uninformative('model_disabled', qid, cid)
     start = perf_counter()
-    timeout = min(3., max(0., float(payload['budget_ms']) / 1000))
+    live = payload.get('live_review') or {}
+    relink = live.get('reason') == 'occlusion_relink'
+    budget = max(0., float(payload['budget_ms']) / 1000)
+    # Leave time for transport and the authority's version/lease check.
+    timeout = min(8., max(0., budget - .12)) if relink else min(5. if live else 3., budget)
+    slot = _LIVE_RELINK_SLOTS if relink else _VLM_SLOT
     request_id = None
     verdict = uninformative('model_or_crop_unavailable', qid, cid)
     raw_content = None
@@ -538,7 +612,7 @@ def structured_vlm(payload):
         remaining = timeout - (perf_counter() - start)
         if remaining <= 0:
             return uninformative('timeout', qid, cid)
-        if not _VLM_SLOT.acquire(blocking=False):
+        if not slot.acquire(blocking=False):
             return uninformative('model_busy', qid, cid)
         try:
             request_id = uuid4().hex
@@ -546,7 +620,7 @@ def structured_vlm(payload):
                                   candidate_frame=cid, budget_ms=remaining * 1000)), flush=True)
             raw = embedded_completion(body, remaining, payload)
         finally:
-            _VLM_SLOT.release()
+            slot.release()
         if perf_counter() - start >= timeout:
             verdict = uninformative('timeout', qid, cid)
             return verdict
@@ -628,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if self.path == '/health' else 404, dict(backend=BACKEND))
 
     def do_POST(self):
-        if self.path not in {'/compare', '/quality', '/evidence/local', '/evidence/vlm', '/evidence/gallery'}:
+        if self.path not in {'/compare', '/quality', '/evidence/local', '/evidence/vlm', '/evidence/gallery', '/evidence/inspection'}:
             self.reply(404, dict(status='not_found'))
             return
         start, payload, code = perf_counter(), {}, 200
@@ -641,6 +715,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(payload, dict) and self.headers.get('X-Desktop-Review'):
                 payload['_review'] = self.headers['X-Desktop-Review']
             result = {'/quality': crop_quality, '/compare': compare, '/evidence/local': local_evidence,
+                      '/evidence/inspection': inspect_vessel,
                       '/evidence/vlm': structured_vlm, '/evidence/gallery': gallery_evidence}[self.path](payload)
         except FrameNotFound as exc:
             print(f"/compare: {exc!r}", file=sys.stderr, flush=True)

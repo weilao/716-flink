@@ -90,6 +90,7 @@ function translate(event = {}, source = event.source || 'tracks') {
       ambiguous_candidates: '候选有歧义，保留独立航迹',
       no_candidate_in_gate: '时空门内无候选',
       unique_candidate_in_gate: '唯一候选进入复核',
+      last_live_fragment_retired: '目标丢失，保留历史身份',
       last_live_fragment_lost: '实体进入休眠', ttl_elapsed: '休眠到期',
       capacity_eviction: '休眠池容量回收', identity_rewrite_applied: '已重连休眠实体',
       scope_mismatch: '作用域不匹配，未执行',
@@ -133,6 +134,39 @@ const entityId = value => String(value == null ? '' : value).replace(/^ship:/, '
 const phaseOf = object => String(object.trackPhase || '').toUpperCase();
 const legacy = object => Boolean(object.isLegacy || phaseOf(object) === 'LEGACY');
 const confirmed = object => !legacy(object) && phaseOf(object) === 'CONFIRMED';
+const visionText = {
+  MEASURED: '本帧视觉实测', COAST: '主动抽帧，沿用航迹',
+  OCCLUDED: '实检未匹配', UNAVAILABLE: '视觉观测不可用', LOST: '目标丢失，保留历史身份',
+};
+function visionState(object, frame) {
+  if (object.visualState) return object.visualState;
+  // Previously captured live snapshots may not carry a visualState field.
+  if (object.visionObserved) return 'MEASURED';
+  if (object.missed > 0 || ['ok', 'cached'].includes(frame.status)) return 'OCCLUDED';
+  return frame.status === 'skipped' ? 'COAST' : 'UNAVAILABLE';
+}
+function shipName(object) {
+  return object.identityState === 'PENDING' && object.temporaryLabel
+    ? object.temporaryLabel+' · 身份未确认' : (object.label || '待确认');
+}
+function skipReason(frame) {
+  if (frame?.backend === 'live-reorder-timeout') return '检测结果等待超时';
+  if (frame?.backend === 'live-admission-coast') return '检测入口跳检';
+  return '主动抽帧';
+}
+function visionHint(object, frame) {
+  const state = visionState(object, frame);
+  if (state === 'COAST') return skipReason(frame) + (object.predictedBox ? '，沿用航迹' : '，无有效预测框');
+  if (state === 'OCCLUDED' && object.predictedBox) return '实检未匹配，短时外推';
+  return visionText[state] || visionText.UNAVAILABLE;
+}
+function isLossEvent({decisionAudit: audit}) {
+  return audit?.stage === 'DORMANT_POOL' && audit.outcome === 'LOST';
+}
+function lossCount(frame) {
+  const named = (frame.lostShips || []).length + (frame.objects || []).filter(o => o.visualState === 'LOST').length;
+  return Math.max(named, (frame.events || []).filter(isLossEvent).length);
+}
 const degradedModalities = new Set([
   'RADAR_SUSTAINED', 'VISION_HOLD_ESTIMATE', 'CROSS_MODAL_CONFLICT',
   'DUAL_COAST_REACHABLE', 'BLIND_DEGRADED', 'SUPPRESSED',
@@ -341,7 +375,8 @@ function buildResultModel(frame = {}, selectedEntity = null) {
   const objects = frame.objects || [];
   const selected = objects.find(o => o.key === selectedEntity);
   const nearestOf = list => list.filter(o => Number.isFinite(o.range)).reduce((a, b) => !a || b.range < a.range ? b : a, null);
-  const measured = selected || nearestOf(objects.filter(o => o.radarObserved)) || nearestOf(objects);
+  const located = objects.filter(o => o.visualState !== 'LOST');
+  const measured = selected || nearestOf(located.filter(o => o.radarObserved)) || nearestOf(located);
   const nearest = Number.isFinite(measured?.range) ? measured.range : null;
   const alert = selected ? Boolean(selected.alertActive) : objects.some(o => o.alertActive);
   const statusTrack = selected || objects.find(o => o.alertActive);
@@ -354,35 +389,45 @@ function buildResultModel(frame = {}, selectedEntity = null) {
   const held = alert && statusTrack?.alertState === 'HELD';
   const status = clear ? '警报解除' : held ? '近距警戒保持' : alert ? '近距警戒' : degraded ? '警戒退化' : '未触发近距警戒';
   const detail = clear ? '有效雷达回波确认目标离开警戒范围' : held ? '当前雷达证据不足，暂时保持警戒' : degraded ? '证据不足，距离风险未知' : alert ? '近距警戒生效' : '当前帧无近距警报';
-  const fastLines = objects.length ? objects.map(object => {
+  const fastLines = objects.map(object => {
+    if (object.visualState === 'LOST') return `${shipName(object)} · ${visionText.LOST}`;
     const distance = Number.isFinite(object.range)
       ? `${object.radarObserved ? '雷达支持测距' : '估计距离'} ${fmt(object.range)} 米${formatUncertainty(object.rangeUncertaintyM)}` : '当前帧没有可用目标测距';
     const state = object.visionObserved && object.radarObserved ? '本帧双模态实测'
-      : object.visionObserved ? '本帧视觉实测'
-      : object.radarObserved ? '本帧雷达实测'
-      : object.predictedBox ? '本帧观测缺失，短时外推' : '本帧无可确认观测';
-    return `${object.label || '待核实'} · ${distance} · ${state}`;
-  }) : ['当前帧没有可用目标测距'];
-  const slowEvents = (frame.events || []).filter(event => ['slow', 'fa_reviews', 'receipts', 'entities'].includes(event.source)).map(event => translate(event));
-  const slowLines = slowEvents.length ? [...new Set(slowEvents)].slice(0, 3) : ['本帧快道直通融合 · 未触发慢道介入'];
-  const advice = clear ? '保持当前航向并继续观察' : alert || degraded || (nearest != null && nearest < 20)
-    ? '减速并保持安全距离，持续确认目标运动' : '保持当前航向，继续观察雷达与视觉';
-  return { status, clear, alert, detail, advice, nearest, selected, uncertainty: measured?.rangeUncertaintyM,
+      : [object.radarObserved && '本帧雷达实测', visionHint(object, frame)].filter(Boolean).join(' · ');
+    return `${shipName(object)} · ${distance} · ${state}`;
+  });
+  for (const label of frame.lostShips || []) fastLines.push(`${label} · ${visionText.LOST}`);
+  if (!frame.lostShips?.length && !objects.some(o => o.visualState === 'LOST') && lossCount(frame))
+    fastLines.push(visionText.LOST);
+  if (!fastLines.length) fastLines.push('当前帧没有可用目标测距');
+  const slowEvents = (frame.events || []).filter(event => !isLossEvent(event) && ['slow', 'fa_reviews', 'receipts', 'entities'].includes(event.source)).map(event => translate(event));
+  const slowLines = slowEvents.length ? [...new Set(slowEvents)].slice(0, 3) : ['快道持续跟踪 · 暂无视觉复核记录'];
+  return { status, clear, alert, detail, nearest, selected, uncertainty: measured?.rangeUncertaintyM,
     advisory: frame.advisory, fastLines, slowLines, events: slowLines, entities: summarizeEntities(objects) };
 }
 
 function renderResult(frame, selectedEntity, result) {
   const model = buildResultModel(frame, selectedEntity);
-  const range = model.nearest === null ? '当前帧没有可用目标测距' : `最近目标 ${fmt(model.nearest)} 米${formatUncertainty(model.uncertainty)}`;
-  result.innerHTML = `<div class="status ${model.clear ? 'clear' : model.alert ? 'alert' : ''}"><strong>${model.status}</strong><small>${model.detail}</small></div>` +
-    `<div class="distance"><strong>快道实时融合</strong><div>${model.fastLines.map(line => `<div>${line}</div>`).join('')}</div>` +
-    `<div class="eventline"><strong>慢道复核与融合决策</strong>${model.slowLines.map(line => `<div>${line}</div>`).join('')}</div>` +
-    `<div class="advice"><strong>当前航行建议</strong>${model.advice}</div>`;
+  function tile(cls, heading, lines, small=false) {
+    const box=document.createElement('div');box.className=cls;
+    const title=document.createElement('strong');title.textContent=heading;box.append(title);
+    for(const line of lines){const n=document.createElement(small?'small':'div');n.textContent=line;box.append(n);}
+    return box;
+  }
+  const lines=model.slowLines.slice();
+  if(frame.review && frame.review.reason!=='routine_no_model'){
+    const names={same:'相同目标',same_target:'相同目标',different:'不同目标',different_target:'不同目标',uninformative:'证据不足',uncertain:'无法确定'};
+    const text=names[frame.review.verdict];
+    if(text)lines.push('视觉复核：'+text+(Number.isFinite(frame.review.confidence)?' · 置信度 '+frame.review.confidence:''));
+  }
+  result.replaceChildren(tile('status '+(model.clear?'clear':model.alert?'alert':''),model.status,[model.detail],true),
+      tile('distance','快道实时融合',model.fastLines),tile('eventline','慢道复核与融合决策',lines));
   const advisory = advisoryDisplayText(model.advisory);
   if (advisory) {
     const note = result.ownerDocument.createElement('small');
     note.textContent = `智能复核建议：${advisory}`;
-    result.querySelector('.advice').append(note);
+    result.querySelector('.eventline').append(note);
   }
   result.dataset.frame = `${frame.clip}:${frame.frame}`;
 }
@@ -519,7 +564,7 @@ if (typeof document !== 'undefined') (() => {
     const context = visionContext;
     context.font = 'bold 36px Microsoft YaHei, sans-serif';
     visionHits.length = 0;
-    const boxes = frame.objects.filter(object => object.measuredBox || object.predictedBox);
+    const boxes = frame.objects.filter(object => object.visualState !== 'LOST' && (object.measuredBox || object.predictedBox));
     const labels = [];
     for (const object of boxes) {
       const measured = Boolean(object.visionObserved && object.measuredBox);
@@ -527,23 +572,19 @@ if (typeof document !== 'undefined') (() => {
       if (!geometry) continue;
       const [left, top, right, bottom] = geometry.map((value, i) => value * scale + (i % 2 ? y : x));
       const selected = store.selectedEntity === object.key;
-      context.strokeStyle = measured ? (selected ? '#a1fff5' : '#35f4dd') : '#c0afff';
+      const state = visionState(object, frame);
+      const missed = state === 'OCCLUDED';
+      const unknown = state === 'UNAVAILABLE';
+      context.strokeStyle = missed ? '#ffd34d' : unknown ? '#c4cbd2' : '#38e691';
       context.lineWidth = selected ? 8 : 5;
       context.setLineDash(measured ? [] : [14, 10]);
-      if (measured) context.strokeRect(left, top, right - left, bottom - top);
-      else {
-        const [varX, varY] = object.predictionCovariance || [];
-        const uncertainty = value => Number.isFinite(value) && value >= 0 ? 2 * Math.sqrt(value) * scale : 0;
-        context.beginPath();
-        context.ellipse((left + right) / 2, (top + bottom) / 2, Math.max(1, (right-left)/2 + uncertainty(varX)),
-          Math.max(1, (bottom-top)/2 + uncertainty(varY)), 0, 0, 2 * Math.PI);
-        context.fillStyle = '#a28cff35'; context.fill(); context.stroke();
-      }
+      context.strokeRect(left, top, right - left, bottom - top);
       context.setLineDash([]);
-      const label = (measured ? '' : '外推 ') + (object.label || '待核实');
+      const label = shipName(object) + (missed ? ' · 短时外推' : unknown ? ' · 观测不可用' : '');
       visionHits.push({ key: object.key, left, top, right, bottom });
       const width = context.measureText(label).width + 26;
-      labels.push({ label, x: Math.max(0, Math.min(left, vision.width - width)), top, bottom, width });
+      labels.push({ label, x: Math.max(0, Math.min(left, vision.width - width)), top, bottom, width,
+        background: missed ? '#775100' : unknown ? '#445367' : '#006140' });
     }
     const placed = [];
     for (const item of labels.reverse()) {
@@ -556,7 +597,7 @@ if (typeof document !== 'undefined') (() => {
         x + width + 3 <= item.x || item.x + item.width + 3 <= x || candidate + step <= item.y || item.y + step <= candidate
       )) || attempts[0];
       placed.push({ x, y: labelY, width });
-      context.fillStyle = '#005952';
+      context.fillStyle = item.background;
       context.fillRect(x, labelY, width, height);
       context.fillStyle = '#fff';
       context.fillText(label, x + 13, labelY + 34);
@@ -658,7 +699,7 @@ if (typeof document !== 'undefined') (() => {
   }
 
   function drawRadarLabel(context, left, top, width, height, object, range) {
-    const label = `${object.label || '待核实'}${object.radarReused ? ' 沿用' : ''} ${Number.isFinite(range) ? `${fmt(range)}米` : '无测距'} `;
+    const label = `${shipName(object)}${object.radarReused ? ' 沿用' : ''} ${Number.isFinite(range) ? `${fmt(range)}米` : '无测距'} `;
     context.font = 'bold 13px Microsoft YaHei, sans-serif';
     const labelWidth = context.measureText(label).width + 8;
     const x = Math.max(2, Math.min(left, context.canvas.width / 3 - labelWidth - 2));
@@ -734,6 +775,7 @@ if (typeof document !== 'undefined') (() => {
     if (!shown || !shownImage) return;
     drawVision(shown, shownImage); drawRadar(shown, shownImage);
     renderResult(shown, store.selectedEntity, $('result'));
+    showReviews();
   }
 
   async function paint() {
@@ -761,10 +803,17 @@ if (typeof document !== 'undefined') (() => {
     renderResult(frame, store.selectedEntity, $('result'));
     shown = frame;
     shownImage = image;
+    showReviews();
+    showFlow();
     updateLag();
     const visible = frame.objects.filter(o => o.visionObserved).length;
-    const held = frame.objects.filter(o => o.predictedBox).length;
-    $('detectCaption').textContent = `识别第 ${frame.frame} 帧 · 视觉实测 ${visible} 艘${held ? ` · 短时外推 ${held} 艘` : ''}`;
+    const held = frame.objects.filter(o => o.predictedBox && visionState(o, frame) === 'COAST').length;
+    const missed = frame.objects.filter(o => o.predictedBox && visionState(o, frame) === 'OCCLUDED').length;
+    const lost = lossCount(frame);
+    $('detectCaption').textContent = [
+      `识别第 ${frame.frame} 帧`, frame.status === 'skipped' ? skipReason(frame) : `实测 ${visible} 艘`,
+      held && `沿用 ${held} 艘`, missed && `短时外推 ${missed} 艘`, lost && `丢失 ${lost} 艘`,
+    ].filter(Boolean).join(' · ');
     $('frameCaption').textContent = `第 ${frame.frame} 帧`;
     document.body.dataset.identityView = chosenView;
     document.body.dataset.frame = `${clip}:${frame.frame}`;
@@ -854,7 +903,7 @@ if (typeof document !== 'undefined') (() => {
     const evidence = object?.associationExplanation;
     const reason = associationReasons[evidence?.unmatchedReason];
     vision.title = object ? [object.label, reason, Number.isFinite(evidence?.normalizedCost)
-      ? `关联代价 ${fmt(evidence.normalizedCost)}` : null, object.predictedBox ? '虚线为外推区' : '实线为视觉实测框']
+      ? `关联代价 ${fmt(evidence.normalizedCost)}` : null, visionHint(object, shown)]
       .filter(Boolean).join(' · ') : '';
   });
   radar.onclick = () => { if (shown) zoom($('mode').textContent, radar.toDataURL('image/png')); };

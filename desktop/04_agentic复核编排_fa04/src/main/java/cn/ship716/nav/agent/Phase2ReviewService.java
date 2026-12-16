@@ -309,7 +309,7 @@ public final class Phase2ReviewService implements AutoCloseable {
         if (flags.size() > QUALITY_FLAGS.size()) return abstain("invalid_quality_flags", pair);
         for (var flag : flags) if (!flag.isTextual() || !QUALITY_FLAGS.contains(flag.asText()))
             return abstain("invalid_quality_flags", pair);
-        if ("uninformative".equals(verdict) || !flags.isEmpty()) {
+        if ("uninformative".equals(verdict)) {
             var missing = abstain(value.path("reason").asText(), pair);
             missing.set("quality_flags", flags.deepCopy());
             return missing;
@@ -322,6 +322,7 @@ public final class Phase2ReviewService implements AutoCloseable {
         for (var cue : cues) if (!cue.isTextual() || !CUES.contains(cue.asText())) return abstain("invalid_cue", pair);
         var out = abstain(value.path("reason").asText(), pair);
         out.put("verdict", verdict).set("confidence", confidence);
+        out.set("quality_flags", flags.deepCopy());
         out.set("visible_cues", cues.deepCopy());
         return out;
     }

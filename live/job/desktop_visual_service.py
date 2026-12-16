@@ -68,6 +68,8 @@ class Calls:
         started = time.monotonic()
         content = body["messages"][0]["content"]
         phase = "verdict" if "json_schema" in body["response_format"] else "score"
+        if body["response_format"].get("json_schema", {}).get("name") == "vessel_inspection":
+            phase = "inspection"
         media = [part["image_url"]["url"].split(",", 1)[1] for part in content[1:]]
         hashes = [digest(base64.b64decode(item, validate=True)) for item in media]
         evidence = {k:v for k,v in context.items() if k != "budget_ms"}

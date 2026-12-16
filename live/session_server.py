@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 from live_detection_status import observe_detection
-from lifecycle import ROOT,REST,Lifecycle,rest,clip_ended
+from lifecycle import ROOT,REST,Lifecycle,rest,clip_ended,detector_issue
 from hardware import Placements,ROLES
 from gpu_reserve import required_mib
 from rejoin import Rejoins
@@ -21,7 +21,7 @@ def stop_worker(role):
         commands[role]=(last[1],time.monotonic()+10,life.snap()['runId'],'RUNNING')
 hardware=Placements(None,REST,{role:ROLES[role] for role in roles},stop_worker)
 hardware.gpu_monitor=True
-life=Lifecycle(hardware)
+life=Lifecycle(hardware,rejoins.decorate)
 def reset_after_job(jid,rid):
     j=rest('/jobs/'+jid)
     if not j or j.get('state') not in ('CANCELED','FINISHED','FAILED','SUSPENDED') or j['name']!='716 desktop visual review cluster-live-demo|'+rid:raise RuntimeError('复位作业身份无效')
@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             if s['phase']!='RUNNING':
                 for rows in h['groups'].values():
                     for row in rows:row['canStop']=False
-            return self.data(200,dict(h,controlKey=web_key,session=s))
+            return self.data(200,dict(h,controlKey=web_key,session=s,detectorIssue=detector_issue(h)))
         if p=='/api/job/status':return self.data(200,life.snap())
         if p=='/api/job/events':
             self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Cache-Control','no-store');self.end_headers()

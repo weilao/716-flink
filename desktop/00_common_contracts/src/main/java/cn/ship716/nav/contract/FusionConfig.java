@@ -27,6 +27,18 @@ public final class FusionConfig implements java.io.Serializable {
     /** Compatibility for callers that explicitly configured a legacy coast length. */
     public int maxCoastFrames = DEFAULT_MAX_COAST_FRAMES;
     public long trackletCoastUs = 450_000;
+    /** Opt-in for sampled live video. Durations use capture time, including skipped frames. */
+    public boolean liveIdentityTracking = false;
+    /** Independent recordings in one online run must not share a scene. */
+    public boolean liveClipBoundaries = false;
+    public boolean liveVisualChecks = false;
+    public String liveIdentityMediaRoot;
+    public long liveIdentityWaitUs = 5_000_000;
+    /** Calibrate only for a fixed camera installation. Zero disables the horizon cut. */
+    public double minWaterlineBottomRatio = 0;
+    public boolean liveRejectLargeCornerBoxes = false;
+    public boolean liveConfirmedAlertsOnly = false;
+    public double liveSameVesselConfidence = .65;
 
     public long maxOcclusionGapUs = 10_000_000;
 
@@ -36,6 +48,7 @@ public final class FusionConfig implements java.io.Serializable {
     public long relinkRadarExtensionUs = 1_500_000;
     public long relinkFormationExtensionUs = 1_000_000;
     public long relinkHardCapUs = 10_000_000;
+    private static final long MAX_RELINK_WINDOW_US = 30_000_000;
     public long relinkReviewLeaseUs = 15_000_000;
 
     public double cameraMotionMinConfidence = 0.35;
@@ -260,10 +273,14 @@ public final class FusionConfig implements java.io.Serializable {
         if (pairingWindowUs < 0 || outOfOrderUs < 0 || idleUs <= 0 || lateRadarUs <= 0
 
                 || detectionTimeoutMs < 1 || detectionTimeoutMs > 10_000 || maxCoastFrames < 0
-                || trackletCoastUs < 0 || maxOcclusionGapUs <= 0
+                || trackletCoastUs < 0 || maxOcclusionGapUs <= 0 || liveIdentityWaitUs < 0
+                || !(minWaterlineBottomRatio >= 0 && minWaterlineBottomRatio <= 1)
+                || !(liveSameVesselConfidence > 0 && liveSameVesselConfidence <= 1)
+                || alertRaiseConsecutiveSweeps < 1
+                || liveIdentityTracking && admissionMinObservations < 2
                 || relinkBaseUs <= 0 || relinkEdgeExtensionUs < 0 || relinkEgoMotionExtensionUs < 0
                 || relinkRadarExtensionUs < 0 || relinkFormationExtensionUs < 0
-                || relinkHardCapUs < relinkBaseUs || relinkHardCapUs > 10_000_000 || relinkReviewLeaseUs <= 0
+                || relinkHardCapUs < relinkBaseUs || relinkHardCapUs > MAX_RELINK_WINDOW_US || relinkReviewLeaseUs <= 0
                 || frameWidthPx < 1 || frameHeightPx < 1
 
                 || historyHorizonUs <= 0 || historyPerTarget <= 0 || historyPerClip <= 0
@@ -326,7 +343,7 @@ public final class FusionConfig implements java.io.Serializable {
                 + relinkEgoMotionExtensionUs * ego
                 + relinkRadarExtensionUs * radar
                 + relinkFormationExtensionUs * formation;
-        return Math.min(Math.min(10_000_000, relinkHardCapUs), Math.round(horizon));
+        return Math.min(Math.min(MAX_RELINK_WINDOW_US, relinkHardCapUs), Math.round(horizon));
     }
 
     private static double unit(double value) {

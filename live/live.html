@@ -12,7 +12,15 @@ button,select{background:var(--surface);color:var(--ink);border:1px solid var(--
 [hidden]{display:none!important}.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.tab{text-align:left;padding:5px 10px}.tab strong{display:block;color:var(--muted);font-size:11px}.tab[aria-pressed=true],button[aria-pressed=true]{border-color:var(--accent);background:var(--soft);color:var(--accent)}
 .quad{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{overflow:hidden;border:1px solid var(--line);border-radius:11px;background:var(--surface);min-width:0}.card-head{padding:6px 10px;min-height:33px}.card-head span{text-align:right}.detect-status{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}#frameLag{background:var(--soft);color:var(--accent);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums}#frameLag[data-takeover="true"]{background:var(--danger);color:var(--red)}.card-head label{font-size:12px;white-space:nowrap}.card-head label input{vertical-align:middle}
 .canvas-wrap{position:relative;aspect-ratio:16/9;background:#0b1a22}.canvas-wrap canvas,.canvas-wrap img{display:block;width:100%;height:100%;object-fit:contain;cursor:zoom-in}.toggle{position:absolute;right:8px;top:8px;background:#14323bed;border-color:#8ab4bc;color:#fff;z-index:1;font-size:12px}
-.result{height:100%;min-height:0;overflow:auto;padding:6px 8px;display:grid;align-content:start;gap:4px}.status,.advice,.eventline,.distance{border-radius:8px;padding:4px 9px;background:var(--soft)}.status{font-size:15px;color:var(--accent)}.status.alert{background:var(--danger);color:var(--red)}.status.clear{background:var(--green);color:var(--safe)}.status small{display:block;margin-top:3px}.advice strong,.eventline strong{display:block;margin-bottom:2px}.distance,.eventline{background:var(--bg)}.advice,.eventline,.distance{font-size:12.5px;line-height:1.35}
+.navigation{display:flex;flex-direction:column;min-width:0}
+.result{min-height:0;overflow:auto;padding:6px 8px 4px}.status,.eventline,.distance{border-radius:8px;padding:4px 9px;background:var(--soft)}.status{font-size:15px;color:var(--accent)}.status.alert{background:var(--danger);color:var(--red)}.status.clear{background:var(--green);color:var(--safe)}.status small{display:block;margin-top:3px}.eventline strong{display:block;margin-bottom:2px}.distance,.eventline{background:var(--bg);font-size:12.5px;line-height:1.35}
+.flow{margin:auto 8px 8px;padding:8px 10px;border-radius:8px;background:var(--soft);font-size:13px}
+.flow header{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;color:var(--accent)}
+.flow header span{font-size:12px}.flow[data-busy=true] header span{color:var(--red);font-weight:600}
+.flow dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:6px 0 0}
+.flow dl div+div{border-left:1px solid var(--line);padding-left:10px}
+.flow dt{font-size:12px;color:var(--muted)}.flow dd{margin:1px 0 0;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+@media(max-width:480px){.flow dl{grid-template-columns:1fr}.flow dl div,.flow dl div+div{display:flex;justify-content:space-between;align-items:center;border:0;padding:2px 0}}
 .controls{margin-top:8px;justify-content:flex-start}.controls input{flex:1;min-width:100px;accent-color:var(--accent)}#counter{text-align:right;min-width:100px;font-variant-numeric:tabular-nums}.footnote{margin-top:5px}
 #modal{border:1px solid #6b8d96;border-radius:12px;background:#102025;color:white;margin:auto;padding:8px;max-width:96vw;max-height:96vh}#modal::backdrop{background:#030d13df}#zoom{display:block;max-width:calc(96vw - 18px);max-height:86vh;object-fit:contain}#close{color:white;background:#213b43;margin-bottom:6px;float:right}#zoomTitle{line-height:34px;padding:0 6px}
 @media(min-width:801px) and (max-height:930px){.shell{width:min(100% - 32px,max(760px,calc((100vh - 322px) * 16 / 9)),1216px)}}
@@ -20,21 +28,40 @@ button,select{background:var(--surface);color:var(--ink);border:1px solid var(--
 
 .shell{width:min(calc(100% - 28px),1680px)}.bar,.bar label{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.bar{margin:10px 0}.bar span,#connection{color:var(--muted);font-size:12px}.live-layout{display:grid;grid-template-columns:296px minmax(0,1fr);gap:12px;align-items:start}.live-layout aside{display:grid;gap:8px}.live-layout aside section{border:1px solid var(--line);border-radius:11px;background:var(--surface);overflow:hidden}.live-layout aside .head{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-bottom:1px solid var(--line)}#hwInfo,#hwEvents,#actionError{padding:5px 10px;font-size:12px;overflow-wrap:anywhere}#actionError:empty{display:none}.pool{padding:4px}.pool .card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;margin:4px;padding:5px 7px;border-left:3px solid var(--muted);border-radius:4px}.pool .card small{grid-column:1/-1;color:var(--muted)}.pool .card span{font-size:12px}.pool .running{border-left-color:var(--safe);background:var(--green)}.pool .standby{border-left-color:#c38b2d}.pool .offline{border-left-color:var(--red)}.pool button{width:max-content;font-size:12px;grid-column:1/-1}.ledger{max-height:112px;overflow-y:auto}.live-layout details{padding:6px 10px}.live-layout summary{cursor:pointer}.live-layout details p{font-size:12px;margin:3px 0}.stage{min-width:0}.controls{flex-wrap:wrap}.quad .canvas-wrap{min-height:0}.quad .result{display:block}.result>div+div{margin-top:4px}[hidden]{display:none!important}
 @media(max-width:1060px){.live-layout{grid-template-columns:226px minmax(0,1fr)}}
+@media(max-width:530px){header.top{flex-direction:column;align-items:flex-start;gap:2px}header.top .controls{margin-top:3px}header.top h1{font-size:22px}}
 @media(max-width:800px){.live-layout{display:flex;flex-direction:column}.stage,.live-layout aside{width:100%}.live-layout aside{grid-template-columns:repeat(2,minmax(0,1fr))}.quad .result{min-height:0}}
+.eventline .reviewPending{font-weight:650;color:var(--accent)}
+.eventline .reviewAge{font-size:.9em;opacity:.8}
 </style></head><body><main class="shell">
 <header class="top"><div><h1 id="stageTitle">航段在线观测</h1><p id="subtitle">正在连接真集群</p></div><div class="controls"><span id="connection" role="status"></span><button id="theme" type="button">深色</button><button id="full" type="button">全屏</button></div></header>
 <nav id="clips" class="tabs" aria-label="选择航段"></nav>
-<div class="bar"><label>航段 <select id="clipSelect"><option value="clip030">第 08 航段 · 12_clip030 · 播放一遍</option><option value="section06">第 06 航段 · 943 帧 · 播放一遍</option></select></label><label>推流速率 <select id="paceSelect"><option value="1">1.0× 实时</option><option value="2">2.0×</option></select></label><button id="deployBtn" disabled>部署并启动作业</button><button id="stopJobBtn" hidden>停止并卸载</button><span id="phaseMessage" role="status">正在读取集群状态</span></div>
+<div class="bar">
+  <label>航段 <select id="sectionSelect"></select></label>
+  <label>片段 <select id="clipSelect" aria-describedby="rangeDetail"></select></label>
+  <label>推流速率 <select id="paceSelect"><option value="1">1.0× 实时</option><option value="2">2.0×</option></select></label>
+  <label>检测并行度 <select id="opticalParallelism" aria-describedby="detectorCapacity"><option value="2" selected>2 · 双节点</option><option value="1">1 · 单节点</option></select></label>
+  <button id="deployBtn" disabled>部署并启动作业</button><button id="stopJobBtn" hidden>停止并卸载</button>
+  <span id="rangeDetail"></span><span id="detectorCapacity"></span><span id="phaseMessage" role="status">正在读取集群状态</span>
+</div>
 <div class="live-layout"><aside aria-label="主备硬件状态">
 <section><div class="head"><h2>Flink 作业</h2><span id="job">连接中</span></div><div id="hwInfo"></div></section>
 <section><div class="head"><h2>目标检测节点</h2><small>YOLO11n</small></div><div id="detectorCards" class="pool"></div></section>
 <section><div class="head"><h2>模型推理节点</h2><small>Qwen2.5-VL</small></div><div id="decoderCards" class="pool"></div></section>
 <section><div class="head"><h2>接管记录</h2></div><div id="hwEvents" class="ledger"></div><p id="actionError" role="status"></p></section>
 <section><details><summary>本场最近模型回复</summary><div id="modelNotes" aria-label="本场最近模型回复"></div></details></section></aside><div class="stage"><section class="quad" aria-label="四宫格回放">
-<article class="card"><header class="card-head"><h2>① 原始实拍</h2><span id="photoCaption"></span></header><div class="canvas-wrap" id="photoWrap"><img id="photo" alt="原始实拍" tabindex="0" role="button"></div></article>
+<article class="card"><header class="card-head"><h2>① 原始实拍</h2><span><span id="photoCaption"></span> · <span id="photoSendRate" title="按最近 2 秒的 Kafka 原图发送时间计算">发送 — 帧/秒</span></span></header><div class="canvas-wrap" id="photoWrap"><img id="photo" alt="原始实拍" tabindex="0" role="button"></div></article>
 <article class="card"><header class="card-head"><h2>② 目标识别</h2><div class="detect-status"><span id="detectCaption"></span><span id="frameLag" hidden></span></div></header><div class="canvas-wrap"><canvas id="vision" width="1920" height="1080" tabindex="0" role="button" aria-label="放大目标识别画面"></canvas></div></article>
 <article class="card"><header class="card-head"><h2>③ 雷达图像</h2><span id="radarCaption"></span><label><input id="radarDiagnostics" type="checkbox" autocomplete="off"> 算法诊断叠加</label></header><div class="canvas-wrap"><canvas id="radar" width="1920" height="1080" tabindex="0" role="button" aria-label="放大雷达画面"></canvas><button id="mode" class="toggle" type="button">雷达俯视图</button></div></article>
-<article class="card"><header class="card-head"><h2>④ 航行结果</h2><span id="frameCaption"></span></header><div class="canvas-wrap" style="background:var(--surface)"><div id="result" class="result"></div></div></article>
+<article class="card navigation"><header class="card-head"><h2>④ 航行结果</h2><span id="frameCaption"></span></header>
+<div id="result" class="result"></div>
+<section class="flow" id="flowPanel" aria-labelledby="flowHeading">
+  <header><strong id="flowHeading">实时流控与容错状态</strong><span id="flowState">等待首帧</span></header>
+  <dl>
+    <div id="samplingDetail"><dt>抽帧档位</dt><dd id="flowSampling">—</dd></div>
+    <div title="同一帧从原图写入 Kafka 到网关收到融合轨迹，不含浏览器渲染或慢道复核"><dt>快道端到端延迟</dt><dd id="flowLatency">—</dd></div>
+    <div id="takeoverDetail"><dt>最近主备接管</dt><dd id="flowTakeover">—</dd></div>
+  </dl>
+</section></article>
 </section>
 <footer><div class="controls"><button id="followLive" type="button" aria-pressed="true">实时跟随</button><button id="prev" type="button">上一步</button><button id="play" type="button">▶ 播放</button><button id="next" type="button">下一步</button><label>速度 <select id="speed"><option value="0.5">慢速</option><option value="1" selected>正常</option><option value="2">快速</option></select></label><label>身份视角 <select id="identityView"><option value="as-of">实时画面</option><option value="post-commit">纠正后全局</option></select></label><input id="scrub" type="range" min="0" max="0" value="0" aria-label="回放进度"><output id="counter"></output></div><p class="footnote">点击前三个画面放大。直播时原始实拍跟随相机，②③④跟随检测。暂停后可逐帧同步回看，点击实时跟随返回直播。</p></footer></div></div>
 </main><dialog id="modal" aria-labelledby="zoomTitle"><b id="zoomTitle"></b><button id="close" type="button">关闭</button><img id="zoom" alt="放大画面"></dialog>
@@ -131,6 +158,7 @@ function translate(event = {}, source = event.source || 'tracks') {
       ambiguous_candidates: '候选有歧义，保留独立航迹',
       no_candidate_in_gate: '时空门内无候选',
       unique_candidate_in_gate: '唯一候选进入复核',
+      last_live_fragment_retired: '目标丢失，保留历史身份',
       last_live_fragment_lost: '实体进入休眠', ttl_elapsed: '休眠到期',
       capacity_eviction: '休眠池容量回收', identity_rewrite_applied: '已重连休眠实体',
       scope_mismatch: '作用域不匹配，未执行',
@@ -174,6 +202,39 @@ const entityId = value => String(value == null ? '' : value).replace(/^ship:/, '
 const phaseOf = object => String(object.trackPhase || '').toUpperCase();
 const legacy = object => Boolean(object.isLegacy || phaseOf(object) === 'LEGACY');
 const confirmed = object => !legacy(object) && phaseOf(object) === 'CONFIRMED';
+const visionText = {
+  MEASURED: '本帧视觉实测', COAST: '主动抽帧，沿用航迹',
+  OCCLUDED: '实检未匹配', UNAVAILABLE: '视觉观测不可用', LOST: '目标丢失，保留历史身份',
+};
+function visionState(object, frame) {
+  if (object.visualState) return object.visualState;
+  // Previously captured live snapshots may not carry a visualState field.
+  if (object.visionObserved) return 'MEASURED';
+  if (object.missed > 0 || ['ok', 'cached'].includes(frame.status)) return 'OCCLUDED';
+  return frame.status === 'skipped' ? 'COAST' : 'UNAVAILABLE';
+}
+function shipName(object) {
+  return object.identityState === 'PENDING' && object.temporaryLabel
+    ? object.temporaryLabel+' · 身份未确认' : (object.label || '待确认');
+}
+function skipReason(frame) {
+  if (frame?.backend === 'live-reorder-timeout') return '检测结果等待超时';
+  if (frame?.backend === 'live-admission-coast') return '检测入口跳检';
+  return '主动抽帧';
+}
+function visionHint(object, frame) {
+  const state = visionState(object, frame);
+  if (state === 'COAST') return skipReason(frame) + (object.predictedBox ? '，沿用航迹' : '，无有效预测框');
+  if (state === 'OCCLUDED' && object.predictedBox) return '实检未匹配，短时外推';
+  return visionText[state] || visionText.UNAVAILABLE;
+}
+function isLossEvent({decisionAudit: audit}) {
+  return audit?.stage === 'DORMANT_POOL' && audit.outcome === 'LOST';
+}
+function lossCount(frame) {
+  const named = (frame.lostShips || []).length + (frame.objects || []).filter(o => o.visualState === 'LOST').length;
+  return Math.max(named, (frame.events || []).filter(isLossEvent).length);
+}
 const degradedModalities = new Set([
   'RADAR_SUSTAINED', 'VISION_HOLD_ESTIMATE', 'CROSS_MODAL_CONFLICT',
   'DUAL_COAST_REACHABLE', 'BLIND_DEGRADED', 'SUPPRESSED',
@@ -382,7 +443,8 @@ function buildResultModel(frame = {}, selectedEntity = null) {
   const objects = frame.objects || [];
   const selected = objects.find(o => o.key === selectedEntity);
   const nearestOf = list => list.filter(o => Number.isFinite(o.range)).reduce((a, b) => !a || b.range < a.range ? b : a, null);
-  const measured = selected || nearestOf(objects.filter(o => o.radarObserved)) || nearestOf(objects);
+  const located = objects.filter(o => o.visualState !== 'LOST');
+  const measured = selected || nearestOf(located.filter(o => o.radarObserved)) || nearestOf(located);
   const nearest = Number.isFinite(measured?.range) ? measured.range : null;
   const alert = selected ? Boolean(selected.alertActive) : objects.some(o => o.alertActive);
   const statusTrack = selected || objects.find(o => o.alertActive);
@@ -395,20 +457,21 @@ function buildResultModel(frame = {}, selectedEntity = null) {
   const held = alert && statusTrack?.alertState === 'HELD';
   const status = clear ? '警报解除' : held ? '近距警戒保持' : alert ? '近距警戒' : degraded ? '警戒退化' : '未触发近距警戒';
   const detail = clear ? '有效雷达回波确认目标离开警戒范围' : held ? '当前雷达证据不足，暂时保持警戒' : degraded ? '证据不足，距离风险未知' : alert ? '近距警戒生效' : '当前帧无近距警报';
-  const fastLines = objects.length ? objects.map(object => {
+  const fastLines = objects.map(object => {
+    if (object.visualState === 'LOST') return `${shipName(object)} · ${visionText.LOST}`;
     const distance = Number.isFinite(object.range)
       ? `${object.radarObserved ? '雷达支持测距' : '估计距离'} ${fmt(object.range)} 米${formatUncertainty(object.rangeUncertaintyM)}` : '当前帧没有可用目标测距';
     const state = object.visionObserved && object.radarObserved ? '本帧双模态实测'
-      : object.visionObserved ? '本帧视觉实测'
-      : object.radarObserved ? '本帧雷达实测'
-      : object.predictedBox ? '本帧观测缺失，短时外推' : '本帧无可确认观测';
-    return `${object.label || '待核实'} · ${distance} · ${state}`;
-  }) : ['当前帧没有可用目标测距'];
-  const slowEvents = (frame.events || []).filter(event => ['slow', 'fa_reviews', 'receipts', 'entities'].includes(event.source)).map(event => translate(event));
-  const slowLines = slowEvents.length ? [...new Set(slowEvents)].slice(0, 3) : ['本帧快道直通融合 · 未触发慢道介入'];
-  const advice = clear ? '保持当前航向并继续观察' : alert || degraded || (nearest != null && nearest < 20)
-    ? '减速并保持安全距离，持续确认目标运动' : '保持当前航向，继续观察雷达与视觉';
-  return { status, clear, alert, detail, advice, nearest, selected, uncertainty: measured?.rangeUncertaintyM,
+      : [object.radarObserved && '本帧雷达实测', visionHint(object, frame)].filter(Boolean).join(' · ');
+    return `${shipName(object)} · ${distance} · ${state}`;
+  });
+  for (const label of frame.lostShips || []) fastLines.push(`${label} · ${visionText.LOST}`);
+  if (!frame.lostShips?.length && !objects.some(o => o.visualState === 'LOST') && lossCount(frame))
+    fastLines.push(visionText.LOST);
+  if (!fastLines.length) fastLines.push('当前帧没有可用目标测距');
+  const slowEvents = (frame.events || []).filter(event => !isLossEvent(event) && ['slow', 'fa_reviews', 'receipts', 'entities'].includes(event.source)).map(event => translate(event));
+  const slowLines = slowEvents.length ? [...new Set(slowEvents)].slice(0, 3) : ['快道持续跟踪 · 暂无视觉复核记录'];
+  return { status, clear, alert, detail, nearest, selected, uncertainty: measured?.rangeUncertaintyM,
     advisory: frame.advisory, fastLines, slowLines, events: slowLines, entities: summarizeEntities(objects) };
 }
 
@@ -427,12 +490,12 @@ function renderResult(frame, selectedEntity, result) {
     if(text)lines.push('视觉复核：'+text+(Number.isFinite(frame.review.confidence)?' · 置信度 '+frame.review.confidence:''));
   }
   result.replaceChildren(tile('status '+(model.clear?'clear':model.alert?'alert':''),model.status,[model.detail],true),
-      tile('distance','快道实时融合',model.fastLines),tile('eventline','慢道复核与融合决策',lines),tile('advice','当前航行建议',[model.advice]));
+      tile('distance','快道实时融合',model.fastLines),tile('eventline','慢道复核与融合决策',lines));
   const advisory = advisoryDisplayText(model.advisory);
   if (advisory) {
     const note = result.ownerDocument.createElement('small');
     note.textContent = `智能复核建议：${advisory}`;
-    result.querySelector('.advice').append(note);
+    result.querySelector('.eventline').append(note);
   }
   result.dataset.frame = `${frame.clip}:${frame.frame}`;
 }
@@ -569,7 +632,7 @@ if (typeof document !== 'undefined') (() => {
     const context = visionContext;
     context.font = 'bold 36px Microsoft YaHei, sans-serif';
     visionHits.length = 0;
-    const boxes = frame.objects.filter(object => object.measuredBox || object.predictedBox);
+    const boxes = frame.objects.filter(object => object.visualState !== 'LOST' && (object.measuredBox || object.predictedBox));
     const labels = [];
     for (const object of boxes) {
       const measured = Boolean(object.visionObserved && object.measuredBox);
@@ -577,23 +640,19 @@ if (typeof document !== 'undefined') (() => {
       if (!geometry) continue;
       const [left, top, right, bottom] = geometry.map((value, i) => value * scale + (i % 2 ? y : x));
       const selected = store.selectedEntity === object.key;
-      context.strokeStyle = measured ? (selected ? '#a1fff5' : '#35f4dd') : '#c0afff';
+      const state = visionState(object, frame);
+      const missed = state === 'OCCLUDED';
+      const unknown = state === 'UNAVAILABLE';
+      context.strokeStyle = missed ? '#ffd34d' : unknown ? '#c4cbd2' : '#38e691';
       context.lineWidth = selected ? 8 : 5;
       context.setLineDash(measured ? [] : [14, 10]);
-      if (measured) context.strokeRect(left, top, right - left, bottom - top);
-      else {
-        const [varX, varY] = object.predictionCovariance || [];
-        const uncertainty = value => Number.isFinite(value) && value >= 0 ? 2 * Math.sqrt(value) * scale : 0;
-        context.beginPath();
-        context.ellipse((left + right) / 2, (top + bottom) / 2, Math.max(1, (right-left)/2 + uncertainty(varX)),
-          Math.max(1, (bottom-top)/2 + uncertainty(varY)), 0, 0, 2 * Math.PI);
-        context.fillStyle = '#a28cff35'; context.fill(); context.stroke();
-      }
+      context.strokeRect(left, top, right - left, bottom - top);
       context.setLineDash([]);
-      const label = (measured ? '' : '外推 ') + (object.label || '待核实');
+      const label = shipName(object) + (missed ? ' · 短时外推' : unknown ? ' · 观测不可用' : '');
       visionHits.push({ key: object.key, left, top, right, bottom });
       const width = context.measureText(label).width + 26;
-      labels.push({ label, x: Math.max(0, Math.min(left, vision.width - width)), top, bottom, width });
+      labels.push({ label, x: Math.max(0, Math.min(left, vision.width - width)), top, bottom, width,
+        background: missed ? '#775100' : unknown ? '#445367' : '#006140' });
     }
     const placed = [];
     for (const item of labels.reverse()) {
@@ -606,7 +665,7 @@ if (typeof document !== 'undefined') (() => {
         x + width + 3 <= item.x || item.x + item.width + 3 <= x || candidate + step <= item.y || item.y + step <= candidate
       )) || attempts[0];
       placed.push({ x, y: labelY, width });
-      context.fillStyle = '#005952';
+      context.fillStyle = item.background;
       context.fillRect(x, labelY, width, height);
       context.fillStyle = '#fff';
       context.fillText(label, x + 13, labelY + 34);
@@ -708,7 +767,7 @@ if (typeof document !== 'undefined') (() => {
   }
 
   function drawRadarLabel(context, left, top, width, height, object, range) {
-    const label = `${object.label || '待核实'}${object.radarReused ? ' 沿用' : ''} ${Number.isFinite(range) ? `${fmt(range)}米` : '无测距'} `;
+    const label = `${shipName(object)}${object.radarReused ? ' 沿用' : ''} ${Number.isFinite(range) ? `${fmt(range)}米` : '无测距'} `;
     context.font = 'bold 13px Microsoft YaHei, sans-serif';
     const labelWidth = context.measureText(label).width + 8;
     const x = Math.max(2, Math.min(left, context.canvas.width / 3 - labelWidth - 2));
@@ -784,6 +843,7 @@ if (typeof document !== 'undefined') (() => {
     if (!shown || !shownImage) return;
     drawVision(shown, shownImage); drawRadar(shown, shownImage);
     renderResult(shown, store.selectedEntity, $('result'));
+    showReviews();
   }
 
   async function paint() {
@@ -808,10 +868,17 @@ if (typeof document !== 'undefined') (() => {
     renderResult(frame, store.selectedEntity, $('result'));
     shown = frame;
     shownImage = image;
+    showReviews();
+    showFlow();
     updateLag();
     const visible = frame.objects.filter(o => o.visionObserved).length;
-    const held = frame.objects.filter(o => o.predictedBox).length;
-    $('detectCaption').textContent = `识别第 ${frame.frame} 帧 · 视觉实测 ${visible} 艘${held ? ` · 短时外推 ${held} 艘` : ''}`;
+    const held = frame.objects.filter(o => o.predictedBox && visionState(o, frame) === 'COAST').length;
+    const missed = frame.objects.filter(o => o.predictedBox && visionState(o, frame) === 'OCCLUDED').length;
+    const lost = lossCount(frame);
+    $('detectCaption').textContent = [
+      `识别第 ${frame.frame} 帧`, frame.status === 'skipped' ? skipReason(frame) : `实测 ${visible} 艘`,
+      held && `沿用 ${held} 艘`, missed && `短时外推 ${missed} 艘`, lost && `丢失 ${lost} 艘`,
+    ].filter(Boolean).join(' · ');
     $('frameCaption').textContent = `第 ${frame.frame} 帧`;
     document.body.dataset.identityView = chosenView;
     document.body.dataset.frame = `${clip}:${frame.frame}`;
@@ -902,7 +969,7 @@ if (typeof document !== 'undefined') (() => {
     const evidence = object?.associationExplanation;
     const reason = associationReasons[evidence?.unmatchedReason];
     vision.title = object ? [object.label, reason, Number.isFinite(evidence?.normalizedCost)
-      ? `关联代价 ${fmt(evidence.normalizedCost)}` : null, object.predictedBox ? '虚线为外推区' : '实线为视觉实测框']
+      ? `关联代价 ${fmt(evidence.normalizedCost)}` : null, visionHint(object, shown)]
       .filter(Boolean).join(' · ') : '';
   });
   radar.onclick = () => { if (shown) zoom($('mode').textContent, radar.toDataURL('image/png')); };
@@ -918,8 +985,40 @@ if (typeof document !== 'undefined') (() => {
   $('modal').onclick = event => { if (event.target === $('modal')) $('modal').close(); };
   let follow=true, runId=null, epoch=0, drawing=false, redraw=false;
   let latestRaw=null, displayedPhoto=null, decodingRaw=false, rawRetry, disconnected=false;
+  let sendRateExpiry;
   let rawChannelEnabled=false;
   let detectorFailover=false;
+  let latestFlow=null;
+  function showFlow(){
+    const paused=!follow;
+    const flow=(paused ? shown?.flow : disconnected ? null : latestFlow) || {};
+    const names={detector:'检测',decoder:'Qwen'};
+    const switching=(flow.switching||[]).map(k=>names[k]).filter(Boolean);
+    const stale=!paused && disconnected;
+    const bridge=shown?.backend==='live-bridge-onnx' && shown.status==='ok';
+    const state=bridge?'桥接实检':{ok:'本帧实检',skipped:skipReason(shown),cached:'本帧使用缓存',timeout:'本帧检测超时',missing:'本帧缺少检测'}[shown?.status];
+    $('flowHeading').textContent=paused?'本帧流控与容错状态':'实时流控与容错状态';
+    $('flowPanel').dataset.busy=String(Boolean(switching.length || stale));
+    $('flowState').textContent=stale?'数据流已断开':switching.length?switching.join('、')+'接管中':
+      !shown?'等待首帧':state||'检测状态未知';
+    const stride=flow.baseStride;
+    const catching=flow.catchupDropped>0;
+    $('flowSampling').textContent=(bridge || flow.bridged>0) && !stale?'稀疏桥接':!Number.isInteger(stride) || stride<1?'—':
+      catching && flow.bridgeIntervalUs?'追赶跳帧':
+      catching?'追赶 · '+flow.catchupStride+' 抽 1':flow.expired>0?'过期跳帧':
+      (flow.catchupDropped===0?'常态':'基础')+' · '+stride+' 抽 1';
+    $('samplingDetail').title='取自 Flink 抽帧算子。基础步长 '+(stride||'—')+
+      '，最近一次采样间隔内追赶跳过 '+(flow.catchupDropped??'—')+' 帧，过期丢弃 '+(flow.expired??'—')+' 帧。'+
+      (flow.bridgeIntervalUs?'桥接目标间隔 '+(flow.bridgeIntervalUs/1000)+' ms，送检 '+flow.bridged+' 帧。':'');
+    const latency=shown?.fastLatencyMs;
+    $('flowLatency').textContent=!stale && Number.isFinite(latency) && latency>=0 ? Math.round(latency)+' ms' : '—';
+    const last=flow.lastTakeover;
+    const measured=last && names[last.lane] && Number.isFinite(last.durationMs) && last.durationMs>0;
+    $('flowTakeover').textContent=measured?names[last.lane]+' 约 '+(last.durationMs/1000).toFixed(1)+' 秒':
+      flow.available?'暂无记录':'—';
+    $('takeoverDetail').title=(measured?last.source+' → '+last.target+'。':'')+
+      '本场从观察到主节点离开注册表，到同一子任务在备机上运行。约每秒采样一次。';
+  }
   const detectorOwners=new Map(), failedSubtasks=new Set(), known=new Map();
   const key=f=>JSON.stringify([f.clipId,f.frame,f.eventTimeUs]);
   const mediaName=/^[a-f0-9]{64}\.jpg$/;
@@ -940,6 +1039,7 @@ if (typeof document !== 'undefined') (() => {
     image.dataset.frame=String(index);
     if($('photo')!==image)$('photo').replaceWith(image);
     displayedPhoto={index,clipId,media:image.src};
+    window.livePreview.onPhoto?.(index);
     $('photoCaption').textContent='实拍第 '+index+' 帧'+(note?' · '+note:'');
     document.body.dataset.rawFrame=String(index);
     updateLag();
@@ -981,11 +1081,18 @@ if (typeof document !== 'undefined') (() => {
       }
     })();
   }
+  function showSendRate(rate){
+    $('photoSendRate').textContent='发送 '+(Number.isFinite(rate)?rate.toFixed(1):'—')+' 帧/秒';
+  }
   function rememberRaw(raw){
     if(!raw || (raw.runId && raw.runId!==runId) || typeof raw.clipId!=='string' ||
        !Number.isSafeInteger(raw.index) || raw.index<0 || !mediaName.test(raw.media))return;
     if(latestRaw && raw.index<=latestRaw.index)return;
-    latestRaw=raw;drawRaw();
+    latestRaw=raw;
+    clearTimeout(sendRateExpiry);
+    showSendRate(raw.sendFps);
+    sendRateExpiry=setTimeout(()=>showSendRate(null),3000);
+    drawRaw();
   }
   function followMode(value){
     if(follow!==value)invalidateRenders();
@@ -1001,7 +1108,7 @@ if (typeof document !== 'undefined') (() => {
       $('scrub').value=index;
       $('counter').textContent=(index+1)+' / '+list.length+' 帧';
     }else clearPhoto();
-    updateLag();
+    showFlow();updateLag();showReviews();
   }
   function drawLatest(){
     if(!list.length || (follow && disconnected))return;
@@ -1064,17 +1171,98 @@ if (typeof document !== 'undefined') (() => {
     }
     updateLag();
   }
-  const replies=new Map();
+  const replies=new Map(), reviews=new Map();
+  const reviewReasons={occlusion_relink:'遮挡后同船比对',near_50m:'首次进入 50 米内',cross_modal_conflict:'视觉与雷达冲突',
+    vision_only:'持续仅有视觉观测',radar_only:'持续仅有雷达观测',score:'外观相似度',verdict:'同船比对'};
+  const modelLabels={uninformative:'证据不足',uncertain:'无法确定',same:'相同目标',different:'不同目标',
+    same_target:'相同目标',different_target:'不同目标',support:'支持同船',contradict:'不支持同船',
+    vessel:'可见船舶',non_vessel:'疑似非船目标'};
+  const details={motorboat:'机动艇',cargo:'货船',passenger:'客船',fishing:'渔船',bow:'船首',stern:'船尾',
+    side:'侧面',oblique:'斜侧面',partial:'部分可见',insufficient:'可见细节不足',occluded:'存在遮挡',visible_wake:'可见尾流'};
+  const receiptLabels={applied:'融合已采纳',expired:'已过期，未采纳',rejected:'融合未采纳',waiting:'等待融合校验',
+    rolled_back:'修订已回滚',duplicate:'重复回执'};
+  let reviewExpiry;
+  function modelText(n){
+    if(n.error)return '模型回复失败';
+    const description=[modelLabels[n.verdict]||'收到模型回复',details[n.vesselType],details[n.aspect],
+      details[n.visibility],details[n.cue]].filter(Boolean);
+    return [...new Set(description)].join(' · ');
+  }
+  function rememberReview(item){
+    if(!item?.id)return;
+    reviews.delete(item.id);reviews.set(item.id,item);
+    if(reviews.size>256)reviews.delete(reviews.keys().next().value);
+  }
+  function reviewSubject(row){
+    if(row.number>0)return '船 #'+row.number;
+    const trigger=known.get(key({clipId:row.clipId,frame:row.trigger,eventTimeUs:row.triggerUs}));
+    const subject=trigger?.objects?.find(o=>o.trackletId===row.targetId);
+    return subject?.temporaryLabel||subject?.label||'待辨认目标';
+  }
+  function showReviews(){
+    clearTimeout(reviewExpiry);
+    const tile=$('result').querySelector('.eventline');
+    if(!shown||!tile)return;
+    const now=Date.now(), frame=shown.frame;
+    const visible=mark=>follow || (Number.isInteger(mark)&&mark<=frame);
+    const calls=[...reviews.values()].filter(r=>(!r.clipId || r.clipId===shown.clipId)
+      && r.trigger<=frame && visible(r.workSeen)).map(r=>
+        r.status==='rolled_back'&&!visible(r.receiptSeen)&&visible(r.appliedSeen)
+          ?{...r,status:'applied',receiptSeen:r.appliedSeen,receiptTs:r.appliedTs}:r);
+    const answered=r=>r.reply && visible(r.replySeen);
+    const decided=r=>r.decision && visible(r.decisionSeen);
+    const otherCandidate=r=>r.historyOnly || (decided(r)&&r.candidate&&r.selectedCandidate&&r.candidate!==r.selectedCandidate);
+    const receipt=r=>r.status && visible(r.receiptSeen) && !otherCandidate(r);
+    const pending=calls.filter(r=>!answered(r)&&!receipt(r)&&!decided(r)
+      && (!follow || now-r.workTs<20000)).sort((a,b)=>b.workTs-a.workTs);
+    const completed=calls.filter(r=>!pending.includes(r)&&!otherCandidate(r));
+    const stamp=r=>Math.max(r.workTs,answered(r)?r.replyTs:0,receipt(r)?r.receiptTs:0,decided(r)?r.decisionTs:0);
+    const last=completed.sort((a,b)=>stamp(b)-stamp(a))[0];
+    if(!pending.length&&!last)return;
+    const nodes=[tile.querySelector('strong')];
+    function line(text,cls=''){
+      const p=document.createElement('div');p.textContent=text;p.className=cls;nodes.push(p);
+    }
+    const reason=r=>reviewReasons[r.reason]||'视觉复核';
+    if(pending.length){
+      const r=pending[0];
+      line('慢道复核进行中'+(pending.length>1?'（'+pending.length+' 项）':'')+' · '+reviewSubject(r)
+        +' · 第 '+r.trigger+' 帧 · '+reason(r),'reviewPending');
+      if(follow)reviewExpiry=setTimeout(showReviews,Math.max(150,20050-now+pending.at(-1).workTs));
+    }
+    if(last){
+      const r=last, hasReply=answered(r), hasReceipt=receipt(r);
+      const observed=hasReceipt?r.receiptSeen:hasReply?r.replySeen:0;
+      const age=Math.max(0,frame-observed);
+      line('最近复核 · '+reviewSubject(r)+' · '+reason(r)+' · 第 '+r.trigger+' 帧触发'
+        +(r.evidence && r.evidence!==r.trigger?'（取图自第 '+r.evidence+' 帧）':''));
+      const waiting=follow && now-stamp(r)>=20000;
+      let decision=hasReceipt?receiptLabels[r.status]:decided(r)
+        ?r.execution==='PROPOSED'?'等待融合回执':r.decision==='ADVISORY'?'仅作视觉参考':'未提交修订'
+        :hasReply&&!r.reply.error?'等待复核决策':'暂无采纳记录';
+      if(follow&&!hasReceipt&&((hasReply&&!decided(r))||r.execution==='PROPOSED')){
+        if(waiting)decision='尚无融合采纳记录';
+        else if(!pending.length)reviewExpiry=setTimeout(showReviews,Math.max(150,20050-now+stamp(r)));
+      }
+      if(hasReceipt&&r.status==='applied'&&decided(r)&&['MERGE_ENTITY','RELINK_TRACK'].includes(r.operation))
+        decision='已恢复同船关联';
+      const verdict=hasReply?modelText(r.reply):decided(r)||hasReceipt?'未收到模型回复':'等待回复超时';
+      line(verdict+' · '+decision+(hasReceipt?' ['+r.status.toUpperCase()+']':''));
+      if(observed>=r.trigger && observed<=frame && (hasReply||hasReceipt))
+        line('第 '+observed+' 帧观察到'+(hasReceipt?'融合回执':'模型回复')+' · 距今 '+age+' 帧','reviewAge');
+    }
+    // Preserve any safety advisory that was rendered for this very frame.
+    tile.replaceChildren(...nodes,...tile.querySelectorAll('small'));
+  }
   function rememberReply(n){
     if(!n || !n.id)return;
     replies.delete(n.id);replies.set(n.id,n);
     if(replies.size>12)replies.delete(replies.keys().next().value);
   }
   function showReplies(){
-    const labels={uninformative:'证据不足',uncertain:'无法确定',same:'相同目标',different:'不同目标',same_target:'相同目标',different_target:'不同目标'};
     const rows=Array.from(replies.values()).reverse().slice(0,5).map(n=>{
       const row=document.createElement('p');
-      const status=n.error?'模型回复失败':labels[n.verdict]||'收到模型回复';
+      const status=modelText(n);
       const time=new Date(n.ts).toLocaleTimeString('zh-CN',{hour12:false});
       row.textContent=time+'　'+status+(Number.isFinite(n.confidence)?' · 置信度 '+n.confidence:'');
       row.title='请求 '+n.id;return row;
@@ -1086,15 +1274,23 @@ if (typeof document !== 'undefined') (() => {
     let dirty=false;
     if(m.kind==='snapshot'){
       if(m.schema!=='desktop-live-v1')return;
+      latestFlow=m.flow||null;
+      if(follow)showFlow();
       rawChannelEnabled=rawChannelEnabled || m.rawChannel===true || Boolean(m.latestRaw);
       invalidateRenders();
+      for(const r of m.visualReviews||[])rememberReview(r);
       for(const n of m.notes||[])rememberReply(n);
       showReplies();
+      if(replies.size)$('modelNotes').parentElement.open=true;
       Object.assign(data.radar,m.radar||{});
       for(const f of m.frames||[])upsert(f);
       rememberRaw(m.latestRaw);
       drawRaw();
       dirty=true;
+    }else if(m.kind==='flow'){
+      latestFlow=m.flow||null;
+      if(follow)showFlow();
+      return;
     }else if(m.kind==='raw_frame'){
       rawChannelEnabled=true;rememberRaw(m);return;
     }else if(m.kind==='frame'){
@@ -1103,7 +1299,14 @@ if (typeof document !== 'undefined') (() => {
       if(f.radar && m.radarPoints)data.radar[f.radar]=m.radarPoints;
       upsert(f);dirty=follow || !shown;
     }else if(m.kind==='model'){
-      rememberReply(m);showReplies();return;
+      const fresh=m.id&&!replies.has(m.id);
+      rememberReply(m);showReplies();
+      if(fresh)$('modelNotes').parentElement.open=true;
+      return;
+    }else if(m.kind==='visual_review'){
+      rememberReview(m.item);
+      if(follow)showReviews();
+      return;
     }else if(m.kind==='patch'){
       for(const p of m.framePatches||[]){
         const f=known.get(key(p));
@@ -1142,13 +1345,17 @@ if (typeof document !== 'undefined') (() => {
   $('identityView').onchange=()=>{store.selectedEntity=null;drawLatest();};
   window.livePreview={accept,hardware,interruptStream(){
     disconnected=true;invalidateRenders();
+    latestFlow=null;showFlow();
+    clearTimeout(sendRateExpiry);showSendRate(null);
     if(!follow && list.length)drawLatest();
   },resumeStream(){
-    disconnected=false;drawRaw();drawLatest();
+    disconnected=false;showFlow();drawRaw();drawLatest();
   },reset(id,label){
     invalidateRenders();stop();follow=true;runId=id;disconnected=false;
-    latestRaw=null;rawChannelEnabled=false;detectorFailover=false;detectorOwners.clear();failedSubtasks.clear();
+    clearTimeout(sendRateExpiry);showSendRate(null);
+    latestFlow=null;latestRaw=null;rawChannelEnabled=false;detectorFailover=false;detectorOwners.clear();failedSubtasks.clear();
     list.length=0;known.clear();replies.clear();showReplies();
+    clearTimeout(reviewExpiry);reviews.clear();$('modelNotes').parentElement.open=false;
     data.radar={};data.finalAliases={};data.clips[0].name=label||'在线实跑';
     index=0;store=createIdentityStore();imgCache.clear();shown=null;shownImage=null;
     for(const c of [vision,radar]){
@@ -1172,26 +1379,105 @@ const el=id=>document.getElementById(id);
 const clock=ms=>new Date(ms).toLocaleTimeString('zh-CN',{hour12:false});
 let stream=null,sessionState=null,access=null;
 const sessionStream=new EventSource('/api/job/events');
-const clipTitle=clip=>clip==='clip030'?'第 08 航段在线观测':clip==='section06'?'第 06 航段在线观测':'航段在线观测';
+const catalog=[{"directory":"01_20221007_1504_白天单段航行","clips":[{"folder":"01_clip109","frames":2525,"durationMs":105107}]},{"directory":"02_20221007_1537_白天连续航段","clips":[{"folder":"01_clip110","frames":2646,"durationMs":110233},{"folder":"02_clip104","frames":1277,"durationMs":53141},{"folder":"03_clip097","frames":1179,"durationMs":49061},{"folder":"04_clip105","frames":290,"durationMs":12037},{"folder":"05_clip106","frames":704,"durationMs":29278},{"folder":"06_clip098","frames":540,"durationMs":22397},{"folder":"07_clip099","frames":663,"durationMs":27567}]},{"directory":"03_20221007_1713_黄昏连续航段","clips":[{"folder":"01_clip100","frames":750,"durationMs":31194},{"folder":"02_clip101","frames":875,"durationMs":36388},{"folder":"03_clip107","frames":605,"durationMs":25148},{"folder":"04_clip108","frames":506,"durationMs":21024},{"folder":"05_clip102","frames":1635,"durationMs":68040},{"folder":"06_clip103","frames":1110,"durationMs":46180}]},{"directory":"04_20221008_1340_白天连续航段A","clips":[{"folder":"01_clip070","frames":259,"durationMs":10956},{"folder":"02_clip071","frames":379,"durationMs":15995},{"folder":"03_clip072","frames":181,"durationMs":7619}]},{"directory":"05_20221008_1403_白天短航段B","clips":[{"folder":"01_clip075","frames":358,"durationMs":15105}]},{"directory":"06_20221008_1418_白天连续航段C","clips":[{"folder":"01_clip082","frames":240,"durationMs":10122},{"folder":"02_clip083","frames":145,"durationMs":6080},{"folder":"03_clip084","frames":212,"durationMs":8951},{"folder":"04_clip086","frames":346,"durationMs":14618}]},{"directory":"07_20221029_1347_白天连续航段","clips":[{"folder":"01_clip005","frames":924,"durationMs":38598},{"folder":"02_clip006","frames":1469,"durationMs":61129}]},{"directory":"08_20221128_1431_苏州连续航段A","clips":[{"folder":"01_clip010","frames":1277,"durationMs":53126},{"folder":"02_clip012","frames":1598,"durationMs":66487},{"folder":"03_clip013","frames":634,"durationMs":26355},{"folder":"04_clip018","frames":1574,"durationMs":65495},{"folder":"05_clip021","frames":963,"durationMs":40054},{"folder":"06_clip022","frames":1487,"durationMs":61875},{"folder":"07_clip023","frames":1239,"durationMs":51543},{"folder":"08_clip024","frames":1225,"durationMs":50962},{"folder":"09_clip026","frames":1304,"durationMs":54249},{"folder":"10_clip028","frames":1525,"durationMs":63447},{"folder":"11_clip029","frames":461,"durationMs":19157},{"folder":"12_clip030","frames":1517,"durationMs":63120},{"folder":"13_clip031","frames":945,"durationMs":39303},{"folder":"14_clip032","frames":864,"durationMs":35926},{"folder":"15_clip033","frames":1335,"durationMs":55542},{"folder":"16_clip034","frames":1393,"durationMs":57958},{"folder":"17_clip037","frames":655,"durationMs":27229},{"folder":"18_clip038","frames":1452,"durationMs":60410},{"folder":"19_clip041","frames":780,"durationMs":32434}]},{"directory":"09_20221128_1528_多船并发航段B","clips":[{"folder":"01_clip043","frames":1394,"durationMs":57996}]},{"directory":"10_20221128_1550_长时连续航段C","clips":[{"folder":"01_clip062","frames":2213,"durationMs":92112},{"folder":"02_clip047","frames":3792,"durationMs":157864},{"folder":"03_clip048","frames":1886,"durationMs":78497},{"folder":"04_clip049","frames":3176,"durationMs":132212}]},{"directory":"11_20221203_1255_多船交会航段A","clips":[{"folder":"01_clip064","frames":991,"durationMs":41222},{"folder":"02_clip065","frames":1457,"durationMs":60623}]},{"directory":"12_20221203_1323_白天连续航段B","clips":[{"folder":"01_clip067","frames":1541,"durationMs":64134},{"folder":"02_clip068","frames":1046,"durationMs":43520},{"folder":"03_clip052","frames":1793,"durationMs":74628},{"folder":"04_clip053","frames":496,"durationMs":20617},{"folder":"05_clip054","frames":1236,"durationMs":51434},{"folder":"06_clip055","frames":454,"durationMs":18866},{"folder":"07_clip069","frames":957,"durationMs":39815},{"folder":"08_clip058","frames":1251,"durationMs":52059},{"folder":"09_clip060","frames":1235,"durationMs":51371},{"folder":"10_clip061","frames":1858,"durationMs":77327}]}];
+const selections=new Map();
+const sectionSelect=el('sectionSelect'),clipSelect=el('clipSelect');
+const numberFormat=new Intl.NumberFormat('zh-CN');
+const countText=n=>numberFormat.format(n)+' 帧';
+for(const {directory,clips} of catalog){
+ const [number,date,time,name]=directory.split('_');
+ const section='section'+number;
+ const option=new Option('第 '+number+' 航段 · '+name,section);
+ option.title=date.slice(0,4)+'-'+date.slice(4,6)+'-'+date.slice(6)+' '+time.slice(0,2)+':'+time.slice(2);
+ sectionSelect.add(option);
+ const add=(key,items,text)=>{
+   const frames=items.reduce((n,c)=>n+c.frames,0);
+   const ms=items.reduce((n,c)=>n+c.durationMs,0);
+   selections.set(key,{section,number,items,frames,ms,text:text+' · '+countText(frames)});
+ };
+ add(section,clips,'整段播放（'+clips.length+' 段）');
+ for(const clip of clips)add(clip.folder.slice(3),[clip],clip.folder);
+}
+function clipTitle(key){
+ const choice=selections.get(key);
+ return choice?'第 '+choice.number+' 航段在线观测':'航段在线观测';
+}
+function selectReplay(key){
+ const choice=selections.get(key);
+ if(!choice)return;
+ if(sectionSelect.value!==choice.section || clipSelect.options[0]?.value!==choice.section){
+   sectionSelect.value=choice.section;
+   clipSelect.replaceChildren();
+   for(const [id,item] of selections){
+     if(item.section===choice.section)clipSelect.add(new Option(item.text,id));
+   }
+ }
+ clipSelect.value=key;
+}
+function describeReplay(frame){
+ const choice=selections.get(clipSelect.value);
+ if(!choice)return;
+ const seconds=Math.round(choice.ms/1000/Number(el('paceSelect').value));
+ const minutes=Math.floor(seconds/60);
+ const duration=(minutes?minutes+' 分 ':'')+seconds%60+' 秒';
+ let remaining=frame;
+ const clip=frame && choice.items.find(c=>{
+   if(remaining<=c.frames)return true;
+   remaining-=c.frames;
+   return false;
+ });
+ el('rangeDetail').textContent=clip
+   ?clip.folder+' · '+numberFormat.format(frame)+' / '+countText(choice.frames)
+   :'播放一遍 · 约 '+duration+' · 播完自动停止';
+}
+selectReplay('clip030');
+describeReplay();
+window.livePreview.onPhoto=describeReplay;
 let editedBeforeStatus=false;
+let freeDetectors=null;
+let detectorIssue='';
+function showDetectorCapacity(){
+ const idle=sessionState?.phase==='IDLE',width=Number(el('opticalParallelism').value);
+ const spare=freeDetectors-(idle?width:0);
+ const short=idle && freeDetectors!==null && spare<0;
+ el('detectorCapacity').textContent=idle && detectorIssue?detectorIssue
+    :freeDetectors===null || (!idle && sessionState?.phase!=='RUNNING')?''
+    :short?'可用检测节点 '+freeDetectors+' 台'+(freeDetectors===1?'，可改选单节点':'，等待注册')
+    :spare===0?(idle?'启动后无空闲检测备机':'当前无空闲检测备机')
+    :(idle?'启动后保留 ':'当前空闲 ')+spare+' 台检测备机';
+ el('deployBtn').disabled=!access||!!sessionState?.releaseError||short||!!detectorIssue||freeDetectors===null;
+}
 function onIdleSelection(){
  if(!sessionState)editedBeforeStatus=true;
- if(!sessionState || sessionState.phase==='IDLE')el('stageTitle').textContent=clipTitle(el('clipSelect').value);
+ if(!sessionState || sessionState.phase==='IDLE'){
+   el('stageTitle').textContent=clipTitle(clipSelect.value);
+   describeReplay();
+ }
+ showDetectorCapacity();
 }
-el('clipSelect').addEventListener('change',onIdleSelection);
+sectionSelect.addEventListener('change',()=>{selectReplay(sectionSelect.value);onIdleSelection()});
+clipSelect.addEventListener('change',onIdleSelection);
 el('paceSelect').addEventListener('change',onIdleSelection);
+el('opticalParallelism').addEventListener('change',onIdleSelection);
 function applySession(s){
  const syncControls=s.phase!=='IDLE' || (sessionState ? sessionState.phase!=='IDLE' : !editedBeforeStatus);
  const changed=!sessionState||s.runId!==sessionState.runId;
- if(changed){if(stream)stream.close();stream=null;window.livePreview.reset(s.runId,s.clip==='clip030'?'第 08 航段在线观测':s.clip==='section06'?'第 06 航段在线观测':'航段在线观测');}
- sessionState=s;el('phaseMessage').textContent=s.message;
- el('deployBtn').hidden=s.phase!=='IDLE';el('deployBtn').disabled=!access;
+ if(changed){if(stream)stream.close();stream=null;window.livePreview.reset(s.runId,clipTitle(s.clip));}
+ sessionState=s;
+ const version=s.jobVersion ? (s.phase==='IDLE'?'待启动版本 ':'本场版本 ')+s.jobVersion.slice(0,12) : '';
+ const statusMessage=s.phase==='IDLE' && /播放完毕/.test(s.message||'') ? '上次回放 · '+s.message : s.message;
+ el('phaseMessage').textContent=[version,s.releaseError||statusMessage].filter(Boolean).join(' · ');
+ el('phaseMessage').title=s.jobVersion||'';
+ el('deployBtn').hidden=s.phase!=='IDLE';
  el('stopJobBtn').hidden=s.phase==='IDLE';el('stopJobBtn').disabled=s.phase==='STOPPING'||!access;
- el('clipSelect').disabled=el('paceSelect').disabled=s.phase!=='IDLE';
+ sectionSelect.disabled=clipSelect.disabled=el('paceSelect').disabled=el('opticalParallelism').disabled=s.phase!=='IDLE';
  if(syncControls){
-   if(s.clip)el('clipSelect').value=s.clip;
+   if(s.clip && clipSelect.value!==s.clip)selectReplay(s.clip);
    if(s.pace)el('paceSelect').value=String(s.pace);
+   el('opticalParallelism').value=String(s.opticalParallelism??(s.phase==='IDLE'?2:1));
+   if(changed || s.phase==='IDLE')describeReplay();
  }
+ showDetectorCapacity();
  if(s.phase==='IDLE')el('stageTitle').textContent=clipTitle(el('clipSelect').value);
  if(s.phase==='RUNNING'&&!stream){
     const current=stream=new EventSource('/api/live/stream');
@@ -1207,7 +1493,11 @@ async function action(name,args){
  const res=await fetch('/api/job/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Demo-Control':access},body:JSON.stringify(args)});
  const json=await res.json();if(!res.ok)throw Error(json.error||'请求失败');applySession(json)
 }
-el('deployBtn').onclick=async()=>{el('deployBtn').disabled=true;try{await action('start',{clip:el('clipSelect').value,paceFactor:Number(el('paceSelect').value)})}catch(e){el('actionError').textContent=e.message;el('deployBtn').disabled=false}};
+el('deployBtn').onclick=async()=>{
+ el('deployBtn').disabled=true;el('actionError').textContent='';
+ try{await action('start',{clip:el('clipSelect').value,paceFactor:Number(el('paceSelect').value),opticalParallelism:Number(el('opticalParallelism').value)})}
+ catch(e){el('actionError').textContent=e.message;showDetectorCapacity()}
+};
 el('stopJobBtn').onclick=async()=>{el('stopJobBtn').disabled=true;try{await action('stop',{runId:sessionState.runId})}catch(e){el('actionError').textContent=e.message;el('stopJobBtn').disabled=false}};
 const stateName={running:'运行中',initializing:'正在分配 / 初始化',standby:'备用待命',waiting_memory:'候补 · 等待显存',admitting:'候补 · 等待注册',offline:'已离线',unregistered:'未注册',unknown:'状态未知',occupied:'槽位已占用',capacity:'显存不足'};
 const returningWorkers=new Set();
@@ -1215,6 +1505,10 @@ let displayedHardwareRun=null;
 function poolCardStatus(card,snapshot){
  if(!snapshot.fresh)return stateName.unknown;
  if(card.pending)return '等待离线确认';
+ if(card.warmState==='failed')return '模型预热失败';
+ if(card.state==='failed')return '子任务失败';
+ if(card.state==='ended')return '子任务已结束';
+ if(card.state==='restarting')return '正在重试';
  if(card.state==='offline'||card.state==='unregistered'||card.state==='admitting'||card.state==='waiting_memory'){
    if(!card.agentOnline)return '等待节点上线';
    if(card.gpu && !card.gpu.eligible)return '等待可用显存';
@@ -1223,7 +1517,7 @@ function poolCardStatus(card,snapshot){
  if(card.state==='standby' || card.state==='capacity'){
    if(card.warmState==='warm')return '热备就绪 · 模型已预载';
    if(card.warmState==='warming')return '备用 · 模型预热中';
-   if(card.warmState==='failed')return '备用 · 模型预热失败';
+   if(card.id.startsWith('detector-'))return '等待模型就绪';
    if(card.state==='capacity' && card.gpu && card.gpu.freeMiB>=card.gpu.requiredMiB)
      return '正在确认热备状态';
  }
@@ -1235,13 +1529,19 @@ async function hardware(){
  const sessionAtRequest=sessionState;
  try{
  const res=await fetch('/api/hardware',{cache:'no-store',signal:AbortSignal.timeout(5000)});if(!res.ok)throw Error('监控接口未连接');
- const h=await res.json();access=h.controlKey;if(sessionState===sessionAtRequest || (sessionState?.runId===h.session.runId && sessionState.phase===h.session.phase))applySession(h.session);if(sessionState?.runId!==h.session.runId || sessionState.phase!==h.session.phase)return;window.livePreview.hardware(h);el('job').textContent=h.jobState;
+ const h=await res.json();access=h.controlKey;
+ if(sessionState===sessionAtRequest || (sessionState?.runId===h.session.runId && sessionState.phase===h.session.phase)){
+   detectorIssue=h.detectorIssue||'';
+   freeDetectors=h.fresh?h.groups.detector.filter(c=>c.state==='standby'&&c.warmState==='warm'&&!c.pending).length:null;
+   applySession(h.session);
+ }
+ if(sessionState?.runId!==h.session.runId || sessionState.phase!==h.session.phase)return;window.livePreview.hardware(h);el('job').textContent=h.jobState;
  el('hwInfo').textContent=(h.error||((h.jobId?'Job '+h.jobId.slice(0,10):'Session 资源池')+' · '+clock(h.observedAt)))+
  (h.otherPlacements.length?' · 当前池外任务 '+h.otherPlacements.map(t=>t.resource+' #'+t.attempt).join('、'):'');
  if(displayedHardwareRun!==h.session.runId){returningWorkers.clear();displayedHardwareRun=h.session.runId}
  for(const [lane,cards] of Object.entries(h.groups)){
   const entries=cards.map(c=>{const item=node('div','');item.className='card '+c.state;
-   if(h.fresh && c.state==='standby' && returningWorkers.delete(c.id)){
+   if(h.fresh && c.state==='standby' && c.warmState==='warm' && returningWorkers.delete(c.id)){
      el('actionError').textContent=c.title+' 已回到备用待命';
    }
    const status=poolCardStatus(c,h);

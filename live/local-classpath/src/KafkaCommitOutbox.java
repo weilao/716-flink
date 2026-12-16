@@ -21,13 +21,30 @@ import java.nio.charset.StandardCharsets;
 import static cn.ship716.nav.cluster.KafkaSupport.*;
 
 /** The Kafka journal is the durable delivery cursor for authoritative identity commits. */
-final class KafkaCommitOutbox implements AutoCloseable {
+public final class KafkaCommitOutbox implements AutoCloseable {
+    public record Settings(String bootstrap, String scenario, String run, Long floor, String entityTopic)
+            implements java.io.Serializable {
+        public KafkaCommitOutbox open() throws IOException {
+            return new KafkaCommitOutbox(bootstrap, scenario, run, floor, true);
+        }
+    }
+    private final java.util.NavigableMap<Long,JsonNode> history = new java.util.TreeMap<>();
+    public java.util.NavigableMap<Long,JsonNode> history() {
+        return java.util.Collections.unmodifiableNavigableMap(history);
+    }
     private final Producer<String, String> producer;
     private final CommitDeliveryCursor cursor = new CommitDeliveryCursor();
     private final String runKey;
     private LiveJournalIndex index;
+    private String quarantineReason;
+    public String quarantineReason() { return quarantineReason; }
 
     KafkaCommitOutbox(String bootstrap, String scenario, String run, Long runJournalFloor) throws IOException {
+        this(bootstrap,scenario,run,runJournalFloor,false);
+    }
+
+    private KafkaCommitOutbox(String bootstrap, String scenario, String run, Long runJournalFloor,
+                              boolean live) throws IOException {
         runKey = key(scenario, run);
         String transactionId = "navigation-identity-" + UUID.nameUUIDFromBytes(runKey.getBytes(StandardCharsets.UTF_8));
         producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all",
@@ -38,6 +55,7 @@ final class KafkaCommitOutbox implements AutoCloseable {
             producer.initTransactions();
             index=LiveJournalIndex.open(bootstrap,scenario,run,runJournalFloor);
             readCursor(bootstrap, runJournalFloor);
+            if (!live && quarantineReason!=null) throw new IOException(quarantineReason);
             if(index!=null)index.start();
         } catch (RuntimeException | IOException failure) {
             producer.close(Duration.ZERO);
@@ -62,7 +80,7 @@ final class KafkaCommitOutbox implements AutoCloseable {
                         partitions.size(), beginning.get(partition), end.get(partition));
                 var cached=index==null?null:index.load(beginning.get(partition),end.get(partition));
                 if(cached!=null){
-                    for(var row:cached.required("rows"))if(row.has("authority"))restore(runKey,
+                    for(var row:cached.required("rows"))if(row.has("authority"))readAuthority(runKey,
                         new org.apache.kafka.common.header.internals.RecordHeader("authority-sequence",row.required("authority").binaryValue()),row.required("value").asText());
                     start=cached.required("next").longValue();
                 }
@@ -85,11 +103,39 @@ final class KafkaCommitOutbox implements AutoCloseable {
                     throw new IOException("Authoritative commit cursor made no progress for 60 seconds: " + positions + " of " + end);
                 for (var record : consumer.poll(Duration.ofMillis(250))) {
                     if (record.offset() >= end.get(new TopicPartition(record.topic(), record.partition()))) continue;
-                    restore(record.key(), record.headers().lastHeader("authority-sequence"), record.value());
+                    readAuthority(record.key(), record.headers().lastHeader("authority-sequence"), record.value());
                 }
             }
         }
-        cursor.validate();
+        validateHistory();
+    }
+
+    // Quarantine deterministic data conflicts only. Broker timeouts, producer
+    // fencing and transaction errors must still fail the execution attempt.
+    void readAuthority(String key, Header header, String record) {
+        if (!runKey.equals(key) || header==null || quarantineReason!=null) return;
+        try {
+            if (record==null || header.value()==null) throw new IOException("Missing authority header or payload");
+            restore(key,header,record);
+        } catch (IOException | IllegalArgumentException invalid) {
+            quarantineReason="invalid_authority_record: "+invalid.getMessage();
+            long seq=-1;
+            if(header.value()!=null) try {seq=Long.parseLong(new String(header.value(),StandardCharsets.UTF_8));}
+            catch(NumberFormatException ignored) {}
+            var detail=JSON.createObjectNode().put("key",runKey).put("reason",quarantineReason).put("sequence",seq);
+            detail.set("prior",history.get(seq));
+            detail.put("conflict",record);
+            System.err.println("live_authority_journal_invalid "+detail);
+        }
+    }
+
+    void validateHistory() {
+        if (quarantineReason!=null) return;
+        try { cursor.validate(); }
+        catch (IOException gap) {
+            quarantineReason=gap.getMessage();
+            System.err.println("live_authority_journal_gap key="+runKey+" sequences="+history.keySet());
+        }
     }
 
     KafkaCommitOutbox(String runKey, Producer<String, String> producer) {
@@ -104,7 +150,14 @@ final class KafkaCommitOutbox implements AutoCloseable {
         long sequence = value.path("commit").path("sequence").asLong();
         if (sequence <= 0 || !Long.toString(sequence).equals(new String(header.value(), StandardCharsets.UTF_8)))
             throw new IOException("Authoritative commit sequence mismatch");
-        cursor.restore(sequence, identity(value));
+        var normalized = normalized(value);
+        // Legacy rows may carry the run only in the Kafka key. New replay
+        // records must always prove their scope in both key and body.
+        if ((normalized.has("scenarioId") || normalized.has("runId") || normalized.has("replay"))
+                && !runKey.equals(key(normalized.path("scenarioId").asText(),normalized.path("runId").asText())))
+            throw new IOException("Authority payload scope mismatch at " + sequence);
+        cursor.restore(sequence, identity(normalized));
+        history.putIfAbsent(sequence,normalized);
     }
 
     static String identity(JsonNode payload) throws IOException {
@@ -121,10 +174,41 @@ final class KafkaCommitOutbox implements AutoCloseable {
                     risk.path("canonicalEntityId").asText(), risk.path("eventTimeUs").asText(),
                     risk.path("version").asText(), risk.path("transition").asText(), risk.path("reason").asText()));
         }
-        return receipt.path("commandId").asText() + "\n" + payload.path("identityChange") + "\n" + versions + "\n" + risks;
+        // Kafka may use a different JSON field order than the local mapper.
+        var change = new java.util.TreeMap<String, String>();
+        payload.path("identityChange").fields().forEachRemaining(e -> change.put(e.getKey(), e.getValue().toString()));
+        var before = new java.util.TreeMap<String,String>();
+        receipt.path("beforeVersions").fields().forEachRemaining(e -> before.put(e.getKey(), e.getValue().asText()));
+        return JSON.writeValueAsString(List.of(receipt.path("commandId").asText(),
+                receipt.path("revisionId").asText(),receipt.path("clipId").asText(),
+                receipt.path("targetId").asText(),receipt.path("eventTimeUs").asText(),
+                receipt.path("status").asText(),change,before,versions,risks));
+    }
+
+    /** The live authority owns the producer lease. A committed change cannot race a
+     * checkpoint of the engine that produced it, or a second reader on takeover. */
+    public void publish(JsonNode payload, String entityTopic) throws IOException {
+        if (!runKey.equals(key(payload.required("scenarioId").asText(), payload.required("runId").asText())))
+            throw new IOException("Wrong authority scope");
+        var records = new java.util.ArrayList<ProducerRecord<String,String>>();
+        var record = new ProducerRecord<>(SLOW, runKey, microsecondFields(payload.deepCopy()).toString());
+        record.headers().add("journal", "slow".getBytes(StandardCharsets.UTF_8));
+        records.add(record);
+        if (entityTopic != null) {
+            com.fasterxml.jackson.databind.node.ObjectNode entityPayload=payload.deepCopy();
+            entityPayload.remove("replay");
+            for (var event : ClusterNavigationJob.entityEvents("slow", entityPayload, null)) {
+                String root = event.required("canonicalEntityId").asText();
+                String partition = entityPartitionKey(payload.get("scenarioId").asText(), payload.get("runId").asText(), root);
+                records.add(new ProducerRecord<>(entityTopic, partition, microsecondFields(event).toString()));
+            }
+        }
+        if (deliver(payload,records)) history.put(payload.required("commit").required("sequence").asLong(),
+                JSON.readTree(payload.toString()));
     }
 
     boolean deliver(JsonNode payload, List<ProducerRecord<String, String>> records) throws IOException {
+        if (quarantineReason!=null) throw new IOException("Quarantined authority: "+quarantineReason);
         long sequence = payload.path("commit").path("sequence").asLong();
         return cursor.deliver(sequence, identity(payload), () -> {
             records.get(0).headers().add("authority-sequence", Long.toString(sequence).getBytes(StandardCharsets.UTF_8));

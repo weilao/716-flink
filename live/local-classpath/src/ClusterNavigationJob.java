@@ -841,7 +841,7 @@ public final class ClusterNavigationJob {
                 if (source.lane == ReplayLane.RADAR) {
                     boolean end = ready.path("radar_end").asBoolean();
                     if (!end && source.radarLagMs>0 && ready.path("_brokerRadarMs").asLong()>0
-                            && System.currentTimeMillis()-ready.path("_brokerRadarMs").asLong()>source.radarLagMs) {
+                            && System.currentTimeMillis()-ready.path("_brokerRadarMs").asLong()>=source.radarLagMs) {
                         if (++staleRadar%100==1) org.slf4j.LoggerFactory.getLogger(ReplayReader.class).info("live_radar_expired run={} count={}",source.run,staleRadar);
                         return InputStatus.MORE_AVAILABLE;
                     }
@@ -1107,7 +1107,7 @@ public final class ClusterNavigationJob {
         }
     }
 
-    enum OutputLane { ALERT, JOURNAL, REVIEW }
+    enum OutputLane { ALERT, JOURNAL, LIVE_JOURNAL, REVIEW }
 
     record OutputSink(String bootstrap, String scenario, String run, String output, OutputLane lane,
                               String entityTopic, Long runJournalFloor) implements Sink<Tuple2<String, String>> {
@@ -1186,7 +1186,7 @@ public final class ClusterNavigationJob {
                         // The slow topic also carries evaluator journals, distinguished by a Kafka header.
 
                         var entities = entityTopic == null ? List.<ObjectNode>of() : entityEvents(stream, payload, lastFrameRoot);
-                        if (lane != OutputLane.JOURNAL || !"fast".equals(stream)) {
+                        if (lane == OutputLane.ALERT || !"fast".equals(stream)) {
                             if (wireBody == null) wireBody = microsecondFields(payload).toString();
                             var message = new ProducerRecord<>(stream.equals("fast") ? FAST : SLOW, key(scenario, run), wireBody);
 
@@ -1220,7 +1220,7 @@ public final class ClusterNavigationJob {
 
                     }
 
-                    if (output != null && (lane != OutputLane.JOURNAL || !"fast".equals(stream))) {
+                    if (output != null && (lane == OutputLane.ALERT || lane == OutputLane.REVIEW || !"fast".equals(stream))) {
 
                         var writer = files.get(stream);
 

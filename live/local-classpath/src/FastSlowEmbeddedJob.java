@@ -17,12 +17,42 @@ import org.apache.flink.streaming.api.functions.sink.v2.DiscardingSink;
 import static org.apache.flink.agents.api.configuration.AgentConfigOptions.*;
 
 public final class FastSlowEmbeddedJob {
+    /** Shared by the fusion authority and the review agent. Leave bounded replays untouched. */
+    static String liveFusion(JsonNode cfg, String source) throws Exception {
+        if (cfg.path("bounded").asBoolean(true) || !"live".equals(cfg.path("mediaMode").asText())) return source;
+        ObjectNode fusion = (ObjectNode) EmbeddedJob.JSON.readTree(source);
+        // Source boundaries are independent of the optional identity policy.
+        fusion.put("liveClipBoundaries", cfg.path("liveClipBoundaries").asBoolean(false));
+        if (!cfg.path("liveExtendedRelink").asBoolean(true))
+            return cfg.has("liveClipBoundaries") ? fusion.toString() : source;
+        if (!fusion.has("liveIdentityTracking")) fusion.put("liveIdentityTracking", true);
+        if (cfg.hasNonNull("frames"))
+            fusion.put("liveIdentityMediaRoot", Path.of(cfg.get("frames").asText()).resolve("live-media").toString());
+        if (!fusion.has("liveVisualChecks")) fusion.put("liveVisualChecks", cfg.path("liveVisualChecks").asBoolean(true));
+        if (!fusion.has("trackletCoastUs")) fusion.put("trackletCoastUs", 900_000);
+        if (!fusion.has("visionHoldMaxUs")) fusion.put("visionHoldMaxUs", 4_000_000);
+        if (!fusion.has("visionFreshUs")) fusion.put("visionFreshUs", 900_000);
+        if (!fusion.has("admissionMinDurationUs")) fusion.put("admissionMinDurationUs", 250_000);
+        if (!fusion.has("liveIdentityWaitUs")) fusion.put("liveIdentityWaitUs", 2_000_000);
+        if (!fusion.has("relinkReviewLeaseUs")) fusion.put("relinkReviewLeaseUs", 8_000_000);
+        if (!fusion.has("minWaterlineBottomRatio")) fusion.put("minWaterlineBottomRatio", .36);
+        if (!fusion.has("liveRejectLargeCornerBoxes")) fusion.put("liveRejectLargeCornerBoxes", true);
+        if (!fusion.has("liveConfirmedAlertsOnly")) fusion.put("liveConfirmedAlertsOnly", true);
+        if (!fusion.has("alertRaiseConsecutiveSweeps")) fusion.put("alertRaiseConsecutiveSweeps", 2);
+        if (!fusion.has("relinkHardCapUs")) fusion.put("relinkHardCapUs", 30_000_000);
+        long cap = fusion.path("relinkHardCapUs").asLong();
+        if (!fusion.has("relinkBaseUs")) fusion.put("relinkBaseUs", cap);
+        if (!fusion.has("maxOcclusionGapUs")) fusion.put("maxOcclusionGapUs", cap);
+        if (!fusion.has("historyHorizonUs")) fusion.put("historyHorizonUs", Math.max(10_000_000, cap));
+        return fusion.toString();
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length<2 || args.length>3 || (args.length==3 && !args[2].equals("--plan")))
             throw new IllegalArgumentException("FastSlowEmbeddedJob job.json fusion.json [--plan]");
         ObjectNode c=(ObjectNode)EmbeddedJob.JSON.readTree(Files.readAllBytes(Path.of(args[0])));
         c.put("batchSlots", EmbeddedJob.batchSlots(c));
-        String fusion=Files.readString(Path.of(args[1]));
+        String fusion=liveFusion(c,Files.readString(Path.of(args[1])));
         JsonNode width=c.path("qwenParallelism");
         if (!width.isMissingNode() && (!width.isIntegralNumber() || !width.canConvertToInt()))
             throw new IllegalArgumentException("qwenParallelism must be an integer");
@@ -30,6 +60,14 @@ public final class FastSlowEmbeddedJob {
         if (!"vllm".equals(c.required("inferenceBackend").asText()) || !"embedded".equals(c.required("modelRoute").asText())
                 || replicas<1 || replicas>128) throw new IllegalArgumentException("Expected embedded vLLM with 1..128 subtasks");
         boolean bounded=c.path("bounded").asBoolean(true);
+        if (!bounded && "live".equals(c.path("mediaMode").asText()) && c.has("opticalParallelism")) {
+            JsonNode detectors=c.required("opticalParallelism");
+            if (!detectors.isIntegralNumber() || !detectors.canConvertToInt()
+                    || detectors.intValue()<1 || detectors.intValue()>2)
+                throw new IllegalArgumentException("Live opticalParallelism must be 1 or 2");
+            if (detectors.intValue()==2)
+                c.put("liveCoordinator",true).put("liveAdaptiveSampling",true);
+        }
         Set<String> identities=new LinkedHashSet<>(Set.of(c.required("runId").asText()));
         if (c.has("additionalReplayIds")) {
             if (!c.required("additionalReplayIds").isArray() || !"camera_radar".equals(c.path("inputProfile").asText()))

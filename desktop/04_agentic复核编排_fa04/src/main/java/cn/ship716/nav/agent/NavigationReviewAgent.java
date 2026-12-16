@@ -167,7 +167,8 @@ public final class NavigationReviewAgent extends Agent {
 
     private record Invocation(String contextJson, ReviewRecord record, RunState run) {}
 
-    private record ToolContext(ReviewInput input, FusionConfig cfg, String visualUrl, long deadlineNs) {}
+    private record ToolContext(ReviewInput input, FusionConfig cfg, String visualUrl, long deadlineNs,
+                               boolean visualConfigured) {}
 
 
 
@@ -351,6 +352,20 @@ public final class NavigationReviewAgent extends Agent {
 
                     record.physics.put(id, check);
 
+                    if (context.cfg().liveIdentityTracking && check.feasible()
+                            && motion != null && motion.compatible() && check.physicsScore() >= .70
+                            && check.radialResidualM() != null && Math.abs(check.radialResidualM()) <= 2.5
+                            && check.projectionResidualPx() != null
+                            && prior.track().operatorNumber() != null && prior.track().operatorNumber() > 0
+                            && query.cluster() != null && prior.cluster() != null
+                            && query.cluster().bearingDeg() != null && prior.cluster().bearingDeg() != null
+                            && query.cluster().radarSweepTimeUs() > prior.cluster().radarSweepTimeUs()
+                            && check.dtUs() <= context.cfg().visionHoldMaxUs
+                            && Math.abs(Math.IEEEremainder(query.cluster().bearingDeg()-prior.cluster().bearingDeg(),360))
+                                <= Math.min(12,4+3*check.dtUs()/1e6)) {
+                        record.evidence.put("radar_pair",id);
+                    }
+
                     if (check.feasible()) record.feasible.put(id, prior);
 
                     else record.feasible.remove(id);
@@ -449,11 +464,15 @@ public final class NavigationReviewAgent extends Agent {
             var tool = new KeyframeCropTool();
             var bundle = input.evidenceBundle();
             boolean authoritative = bundle != null && bundle.hypothesis() != null;
+            boolean liveRelink = authoritative && context.cfg().liveIdentityTracking;
+            Long previousMiss = liveRelink ? input.previousLocalMissUs() : null;
             Map<String, KeyframeCropTool.Match> multiFrame = new TreeMap<>();
             KeyframeCropTool.Pair modelPair = null;
+            Map<String, KeyframeCropTool.Pair> reviewPairs = Map.of();
             if (authoritative) {
                 try {
-                    var prepared = tool.prepare(context.visualUrl(), bundle, candidates.keySet(), context.deadlineNs());
+                    var prepared = tool.prepare(context.visualUrl(), bundle, candidates.keySet(),
+                            context.deadlineNs(), previousMiss);
                     facts.put("multi_frame_status", prepared.status());
                     prepared.matches().forEach(match -> multiFrame.put(match.candidate(), match));
                     facts.set("multi_frame", JSON.valueToTree(prepared.matches()));
@@ -474,6 +493,7 @@ public final class NavigationReviewAgent extends Agent {
                     }
                     record.multiFrameMatches.putAll(multiFrame);
                     modelPair = prepared.representative();
+                    reviewPairs = prepared.byCandidate();
                 } catch (java.io.IOException unavailable) {
                     facts.put("multi_frame_status", unavailable.getClass().getSimpleName());
                 }
@@ -526,10 +546,28 @@ public final class NavigationReviewAgent extends Agent {
                 if (detail != null) row.set("visual_details", detail);
 
             }
+            boolean needsModel = liveRelink && context.cfg().liveVisualChecks;
+            // Matching quality alone cannot authorize a merge across a long gap
+            // or a competing hypothesis. Only a verified vote can restore eligibility.
+            if (needsModel) record.verifiedVisualCandidates.clear();
             var local = authoritative ? authoritativeRelink(context.cfg(), record, bundle)
                     : localRelinkAdvice(context.cfg(), record.visualScores, record.physics, candidateRoots(record, bundle));
-            if (modelPair != null && (local == null || !record.verifiedVisualCandidates.contains(local.candidate()))) {
+            boolean unresolved = local == null || !record.verifiedVisualCandidates.contains(local.candidate());
+            if (liveRelink && !context.visualConfigured()) {
+                facts.put("identity_check", "model_disabled").put("local_identity_miss", false);
+            } else if (liveRelink) {
+                long leaseUs = Math.min(context.cfg().relinkReviewLeaseUs,
+                        Math.max(0L, input.expiresAtUs() - input.anomaly().eventTimeUs()));
+                long identityDeadline = Math.min(context.deadlineNs(),
+                        System.nanoTime() + TimeUnit.MICROSECONDS.toNanos(leaseUs));
+                reviewLiveIdentity(tool, context.visualUrl(), identityDeadline, bundle, record, facts,
+                        reviewPairs, previousMiss, comparison != null || !multiFrame.isEmpty(), unresolved,
+                        needsModel, context.cfg().liveSameVesselConfidence, liveMetadata(input, query, "occlusion_relink"));
+            } else if (unresolved && modelPair != null) {
                 String id = modelPair.candidate().targetId();
+                facts.put("model_query_frame", modelPair.query().id())
+                        .put("model_candidate_frame", modelPair.candidate().id())
+                        .put("model_candidate_track", id);
                 try {
                     long limit = Math.min(context.deadlineNs(), System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3_000));
                     var model = tool.compareOnDemand(context.visualUrl(), modelPair, limit);
@@ -538,9 +576,9 @@ public final class NavigationReviewAgent extends Agent {
                     var cues = new HashSet<String>();
                     model.path("visible_cues").forEach(cue -> cues.add(cue.asText()));
                     if ("support".equals(model.path("verdict").asText()) && confidence >= .90
-                            && cues.size() >= 2 && model.path("quality_flags").isEmpty()
+                            && cues.size() >= 2
                             && record.visualScores.getOrDefault(id, 0d) >= .55) {
-                        record.visualScores.merge(id, confidence, (appearance, visual) -> .25 * appearance + .75 * visual);
+                        record.visualScores.merge(id, weightedConfidence(model), (appearance, visual) -> .25 * appearance + .75 * visual);
                         record.verifiedVisualCandidates.add(id);
                     }
                     if ("contradict".equals(model.path("verdict").asText()) && confidence >= .90) {
@@ -624,6 +662,241 @@ public final class NavigationReviewAgent extends Agent {
 
 
 
+    static boolean requiresVisualReview(EvidenceBundle bundle, Map<String,Double> scores) {
+        var h = bundle.hypothesis();
+        if (h.competing() || h.candidates().size() > 1) return true;
+        for (var physics : bundle.physics()) {
+            if (!physics.compatible() || !h.candidates().contains(physics.candidate())) continue;
+            double score = scores.getOrDefault(physics.candidate(), 0d);
+            if (physics.gapUs() != null && physics.gapUs() > 800_000 || score >= .68 && score < .90)
+                return true;
+        }
+        return false;
+    }
+
+    static Map<String,Object> liveMetadata(ReviewInput input, Evidence trigger, String reason) {
+        var a = input.anomaly();
+        var meta = new LinkedHashMap<String,Object>();
+        meta.put("review_id", input.reviewId());
+        meta.put("attempt_id", input.attemptId());
+        meta.put("clip_id", a.clipId());
+        meta.put("target_id", a.targetId());
+        meta.put("trigger_us", a.eventTimeUs());
+        meta.put("reason", reason);
+        if (trigger != null) {
+            meta.put("trigger_frame", trigger.frameIndex());
+            if (trigger.track().operatorNumber() != null && trigger.track().operatorNumber() > 0)
+                meta.put("operator_number", trigger.track().operatorNumber());
+        }
+        return meta;
+    }
+
+    /** A visual observation is advisory. Identity/risk commands are produced
+     * only by the separately versioned and physically checked decision paths. */
+    static Answer inspectVessel(ReviewInput input, FusionConfig cfg, String url, long deadline) {
+        var a = input.anomaly();
+        String detail = a.detail();
+        if (!cfg.liveVisualChecks || detail == null || !Set.of("live_visual_cross_modal_conflict",
+                "live_visual_vision_only", "live_visual_radar_only", "live_visual_near_50m").contains(detail))
+            return fallback(input, "invalid_inspection");
+        Evidence trigger = null, photo = null;
+        for (var sample : input.history()) {
+            var t = sample.track();
+            if (!Objects.equals(a.clipId(), t.clipId()) || !Objects.equals(a.targetId(), t.targetId())
+                    || !Objects.equals(t.canonicalEntityId(), a.canonicalEntityId())
+                    || t.eventTimeUs() > a.eventTimeUs() || a.eventTimeUs() - t.eventTimeUs() > cfg.visionFreshUs)
+                continue;
+            if (t.eventTimeUs() == a.eventTimeUs()) trigger = sample;
+            if (sample.frameRef() != null && sample.bbox() != null && Objects.equals(t.lastVisionUs(), t.eventTimeUs())
+                    && (photo == null || t.eventTimeUs() > photo.track().eventTimeUs())) photo = sample;
+        }
+        if (trigger == null || photo == null || trigger.track().trackPhase() != EntityIdentity.TrackPhase.CONFIRMED)
+            return fallback(input, "no_measured_crop");
+        String reason = detail.substring("live_visual_".length());
+        var meta = liveMetadata(input, trigger, reason);
+        meta.put("evidence_frame", photo.frameIndex());
+        meta.put("evidence_age_ms", (a.eventTimeUs() - photo.track().eventTimeUs()) / 1_000);
+        if (trigger.cluster() != null) meta.put("measured_range_m", trigger.cluster().rangeM());
+        var crop = new EvidenceBundle.CropRef(a.targetId(), a.targetId(), a.clipId(),
+                photo.track().eventTimeUs(), photo.frameRef(), photo.bbox());
+        try {
+            long budget = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (budget <= 0) return fallback(input, "inspection_timeout");
+            var body = Map.of("live_review", meta, "query", KeyframeCropTool.cropSpec(crop),
+                    "budget_ms", budget, "model_version", Phase2ReviewService.VLM);
+            var assessment = JSON.readTree(KeyframeCropTool.post(KeyframeCropTool.endpoint(url, "/evidence/inspection"),
+                    JSON.writeValueAsString(body), null, deadline));
+            if (!assessment.hasNonNull("verdict"))
+                return fallback(input, assessment.path("status").asText("inspection_unavailable"));
+            var result = answer(input, a.targetId(), null, reason, new ReviewRecord("onVesselInspection"));
+            var audit = (ObjectNode) result.review();
+            audit.remove(List.of("abstainReason","abstain_reason"));
+            audit.put("vlm_invoked", true).put("vlm_used", true).put("vlm_requests", 1)
+                    .put("vlm_model", Phase2ReviewService.VLM).put("vlm_reason", reason);
+            audit.put("decision", "ADVISORY").put("trigger_frame", trigger.frameIndex())
+                    .put("evidence_frame", photo.frameIndex()).set("inspection", assessment);
+            return result;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return fallback(input, "inspection_cancelled");
+        } catch (Exception unavailable) {
+            return fallback(input, "inspection_unavailable");
+        }
+    }
+
+    static double weightedConfidence(JsonNode result) {
+        return result.path("confidence").asDouble(0) * (result.path("quality_flags").isEmpty() ? 1 : .85);
+    }
+
+    private static boolean strongSupport(JsonNode result) {
+        if (!"support".equals(result.path("verdict").asText())
+                || result.path("confidence").asDouble() < .90) return false;
+        var cues = new HashSet<String>();
+        result.path("visible_cues").forEach(cue -> cues.add(cue.asText()));
+        return cues.size() >= 2;
+    }
+
+    // Model comparisons are evidence only. A command must still pass relinkDecision
+    // and the fusion owner's current topology, motion, radar and exclusivity checks.
+    private static void reviewLiveIdentity(KeyframeCropTool tool, String url, long deadline,
+            EvidenceBundle bundle, ReviewRecord record, ObjectNode facts,
+            Map<String,KeyframeCropTool.Pair> pairs, Long previousMiss, boolean compared, boolean unresolved,
+            boolean needsModel, double confidenceFloor, Map<String,Object> meta)
+            throws InterruptedException {
+        var h = bundle.hypothesis();
+        var owners = candidateRoots(record, bundle);
+        var eligible = new java.util.TreeSet<String>();
+        for (var p : bundle.physics()) if (p.compatible() && h.candidates().contains(p.candidate())
+                && record.feasible.containsKey(p.candidate()) && record.visualScores.containsKey(p.candidate()))
+            eligible.add(p.candidate());
+        boolean multiple = h.candidates().size() > 1;
+        boolean comparable = compared && !eligible.isEmpty() && !bundle.crossModalConflict();
+        facts.put("local_identity_miss", false).put("historical_candidates", h.candidates().size())
+                .put("eligible_candidates", eligible.size());
+        if (!unresolved && !needsModel || !comparable) {
+            facts.put("identity_check", !unresolved ? "local_match" : "conflict_or_unavailable");
+            return;
+        }
+        // A multi-owner hypothesis is precisely the ambiguity the model should see.
+        // One historical owner may already have failed the independent age gate.
+        boolean soleOwner = needsModel && !multiple && !h.competing() && eligible.size() == 1;
+        if (!multiple && !needsModel && previousMiss == null) {
+            facts.put("local_identity_miss", true).put("identity_check", "first_local_miss");
+            return;
+        }
+        var requests = facts.putObject("model_comparisons");
+        var supported = new java.util.TreeSet<String>();
+        int rejected = 0;
+        for (String id : eligible) {
+            var pair = pairs.get(id);
+            if (pair == null || !bundle.targetId().equals(pair.query().targetId())
+                    || !id.equals(pair.candidate().targetId())
+                    || pair.query().eventTimeUs() <= pair.candidate().eventTimeUs()
+                    || previousMiss != null && pair.query().eventTimeUs() <= previousMiss) continue;
+            var audit = requests.putObject(id);
+            var verdict = requestVerdict(tool, url, pair, deadline, audit, meta);
+            if (eligible.size() == 1) {
+                facts.put("model_query_frame", pair.query().id()).put("model_candidate_frame", pair.candidate().id())
+                        .put("model_candidate_track", id);
+                if (verdict != null) facts.set("model_comparison", verdict);
+                else facts.put("model_comparison_status", audit.path("status").asText());
+            }
+            if (verdict == null) continue;
+            if ("contradict".equals(verdict.path("verdict").asText())) {
+                record.visualScores.put(id, 0d);
+                record.verifiedVisualCandidates.remove(id);
+            }
+            if (soleOwner ? supportedPair(verdict, confidenceFloor) : strongSupport(verdict)) supported.add(id);
+            if ("contradict".equals(verdict.path("verdict").asText())
+                    && weightedConfidence(verdict) >= .90)
+                rejected++;
+        }
+        if (previousMiss != null) facts.put("previous_local_miss_us", previousMiss);
+        facts.put("local_identity_miss", requests.isEmpty())
+                .put("identity_check", requests.isEmpty() ? "no_clear_pair"
+                        : multiple ? "qwen_multiple_candidates"
+                        : needsModel ? "qwen_uncertain_return" : "qwen_after_two_misses");
+        // Never let a partial response, tie or low-quality comparison elect a winner by elimination.
+        if (supported.size() != 1 || rejected != eligible.size() - 1) {
+            if (supported.size() > 1) {
+                var it = supported.iterator();
+                String a = it.next(), b = it.next();
+                if (!Objects.equals(owners.get(a), owners.get(b))) {
+                    var first = pairs.get(a).candidate();
+                    var last = pairs.get(b).candidate();
+                    if (first.eventTimeUs() > last.eventTimeUs()) {
+                        var swap = first; first = last; last = swap;
+                    }
+                    // Non-simultaneous historic views only. Never union two numbered entities
+                    // by transitivity, even if both resemble the current vessel.
+                    if (last.eventTimeUs() > first.eventTimeUs()) {
+                        var history = facts.putObject("history_comparison");
+                        var result = requestVerdict(tool, url, new KeyframeCropTool.Pair(
+                                "history", last, first), deadline, history, meta);
+                        history.put("possible_duplicate", result != null && strongSupport(result));
+                    }
+                }
+            }
+            return;
+        }
+        String winner = supported.first();
+        if (soleOwner) {
+            // Preserve the structured score and both image references. The fusion
+            // authority checks the owner, graph generation and physical gates again.
+            var result = requests.path(winner).path("result");
+            record.visualScores.put(winner, result.path("confidence").asDouble());
+            record.verifiedVisualCandidates.add(winner);
+            facts.put("supported_pair", winner);
+            return;
+        }
+        if (record.visualScores.get(winner) < .55) return;
+        double confidence = weightedConfidence(requests.path(winner).path("result"));
+        for (var id : eligible) {
+            if (id.equals(winner)) {
+                record.visualScores.put(id, .25 * record.visualScores.get(id) + .75 * confidence);
+                record.verifiedVisualCandidates.add(id);
+            } else {
+                record.visualScores.put(id, 0d);
+                record.verifiedVisualCandidates.remove(id);
+            }
+        }
+    }
+
+    static boolean supportedPair(JsonNode verdict, double floor) {
+        return "support".equals(verdict.path("verdict").asText())
+                && verdict.path("confidence").isNumber() && verdict.path("confidence").asDouble() >= floor
+                && verdict.path("confidence").asDouble() <= 1 && verdict.path("visible_cues").isArray()
+                && !verdict.path("visible_cues").isEmpty();
+    }
+
+    private static JsonNode requestVerdict(KeyframeCropTool tool, String url, KeyframeCropTool.Pair pair,
+                                            long deadline, ObjectNode audit, Map<String,Object> meta) throws InterruptedException {
+        audit.put("query_frame", pair.query().id()).put("candidate_frame", pair.candidate().id());
+        long start = System.nanoTime();
+        if (start >= deadline) {
+            audit.put("status", "budget_timeout");
+            return null;
+        }
+        try {
+            // A single review may compare several predecessors. Its receipt
+            // applies to one selected candidate, never to every comparison.
+            var comparison = new LinkedHashMap<>(meta);
+            comparison.put("candidate_track_id", pair.candidate().targetId());
+            comparison.put("history_only", !Objects.equals(meta.get("target_id"), pair.query().targetId()));
+            // All candidate calls share the original review deadline, including retries.
+            var result = tool.compareOnDemand(url, pair, deadline, comparison);
+            audit.put("status", result.path("reason").asText()).set("result", result);
+            return result;
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (Exception failure) {
+            audit.put("status", failure.getClass().getSimpleName());
+            return null;
+        } finally {
+            audit.put("elapsed_us", (System.nanoTime() - start) / 1000);
+        }
+    }
+
     private static double joint(FusionConfig cfg, MotionProjectionTool.Check physics, double visual) {
 
         return cfg.relinkPhysicsWeight * physics.physicsScore() + cfg.relinkVisualWeight * visual;
@@ -635,7 +908,20 @@ public final class NavigationReviewAgent extends Agent {
         return localRelinkAdvice(cfg, visualScores, physics, Map.of());
     }
 
-    private record RelinkDecision(String candidate, double score, double margin, boolean stableUnique, long gapUs) {}
+    private record RelinkDecision(String candidate, double score, double margin, boolean stableUnique,
+                                  long gapUs, boolean radar) {}
+
+    private static boolean radarReview(ReviewRecord record, EvidenceBundle bundle, String id) {
+        if (bundle == null || bundle.hypothesis() == null || bundle.crossModalConflict()
+                || bundle.hypothesis().competing() || !bundle.hypothesis().candidates().equals(List.of(id))
+                || record.feasible.size() != 1 || !id.equals(record.evidence.path("radar_pair").asText())) return false;
+        var model = record.evidence.path("visual").path("model_comparisons").path(id).path("result");
+        return "support".equals(model.path("verdict").asText())
+                || "uninformative".equals(model.path("verdict").asText())
+                    && !Set.of("timeout","model_busy","model_or_crop_unavailable","invalid_structured_response",
+                        "invalid_quality_flags","invalid_cue","insufficient_visible_cues","crop_quality_gate",
+                        "visual_timeout").contains(model.path("reason").asText());
+    }
 
     private static RelinkDecision relinkDecision(FusionConfig cfg, ReviewRecord record, EvidenceBundle bundle) {
         var roots = candidateRoots(record, bundle);
@@ -648,7 +934,8 @@ public final class NavigationReviewAgent extends Agent {
         if (ranked.isEmpty()) return null;
         var best = ranked.get(0);
         String id = best.getKey();
-        if (!record.verifiedVisualCandidates.contains(id)) return null;
+        boolean radar = cfg.liveIdentityTracking && radarReview(record,bundle,id);
+        if (!record.verifiedVisualCandidates.contains(id) && !radar) return null;
         double appearance = record.visualScores.get(id);
         double margin = best.getValue() - (ranked.size() == 1 ? 0 : ranked.get(1).getValue());
         var consensus = record.multiFrameMatches.get(id);
@@ -658,6 +945,21 @@ public final class NavigationReviewAgent extends Agent {
                 .mapToLong(EvidenceBundle.Physics::gapUs).findFirst().orElse(physics.dtUs());
         int pairs = consensus == null ? 0 : consensus.usablePairs();
         double spread = consensus == null ? 1 : consensus.spread();
+        var evidence = record.evidence.path("visual");
+        if (cfg.liveIdentityTracking && cfg.liveVisualChecks && !bundle.crossModalConflict()
+                && record.feasible.size() == 1 && !bundle.hypothesis().competing()
+                && bundle.hypothesis().candidates().equals(List.of(id))
+                && id.equals(evidence.path("supported_pair").asText())
+                && supportedPair(evidence.path("model_comparison"), cfg.liveSameVesselConfidence)
+                && gapUs > 0 && gapUs <= cfg.maxOcclusionGapUs && pairs > 0)
+            return new RelinkDecision(id, appearance, margin, false, gapUs, false);
+        if (radar && gapUs > 0 && gapUs <= cfg.visionHoldMaxUs) {
+            // The visual verdict can veto this branch, but contributes no positive score.
+            // Give equal weight to reachability and the independent, unique radar match.
+            double confidence = (physics.physicsScore() + 1) / 2;
+            if (confidence >= Math.max(cfg.relinkMinJointScore, cfg.mergeRevisionMinConfidence))
+                return new RelinkDecision(id, confidence, margin, false, gapUs, true);
+        }
         if (!cfg.supportsRelinkAge(gapUs, physics.physicsScore(), appearance, pairs, spread,
                 physics.radialResidualM() != null)) return null;
         boolean isolated = ranked.size() == 1 && record.feasible.size() == 1 && !bundle.hypothesis().competing();
@@ -670,13 +972,14 @@ public final class NavigationReviewAgent extends Agent {
         double confidence = Math.min(1, best.getValue() + (stableUnique ? .045 : consensusCredit));
         if ((!stableUnique && appearance < cfg.relinkMinVisualSim) || margin < .045
                 || confidence < Math.max(cfg.relinkMinJointScore, cfg.mergeRevisionMinConfidence)) return null;
-        return new RelinkDecision(id, confidence, margin, stableUnique, gapUs);
+        return new RelinkDecision(id, confidence, margin, stableUnique, gapUs, false);
     }
 
     private static ModelRouter.Advice authoritativeRelink(FusionConfig cfg, ReviewRecord record, EvidenceBundle bundle) {
         var decision = relinkDecision(cfg, record, bundle);
         return decision == null ? null : new ModelRouter.Advice("RELINK", decision.candidate(), decision.score(),
-                decision.stableUnique() ? "consistent_unique_relink" : "verified_joint_relink");
+                decision.radar() ? "unique_radar_relink" :
+                        decision.stableUnique() ? "consistent_unique_relink" : "verified_joint_relink");
     }
 
     private static Map<String, String> candidateRoots(ReviewRecord record, EvidenceBundle bundle) {
@@ -1115,6 +1418,7 @@ public final class NavigationReviewAgent extends Agent {
             var t = e.track();
             if (!Objects.equals(t.scenarioId(), a.scenarioId()) || !Objects.equals(t.runId(), a.runId())
                     || t.targetId() == null || t.missedFrames() != 0 || e.bbox() == null || e.frameRef() == null
+                    || settings.cfg().liveIdentityTracking && !Objects.equals(t.lastVisionUs(), t.eventTimeUs())
                     || !observed.add(t.targetId())) continue;
             String confirmed = t.canonicalEntityId();
             if (confirmed == null && Objects.equals(t.targetId(), a.targetId())) confirmed = a.canonicalEntityId();
@@ -1821,7 +2125,8 @@ public final class NavigationReviewAgent extends Agent {
 
         var ids = new TreeSet<>(input.candidateVersions().keySet());
 
-        String contextJson = JSON.writeValueAsString(new ToolContext(input, settings.cfg(), settings.visual(), deadline));
+        String contextJson = JSON.writeValueAsString(new ToolContext(input, settings.cfg(), settings.visual(),
+                deadline, settings.visualConfigured()));
 
         if (resources.context() != null) resources.context().getSensoryMemory().set(REVIEW_CONTEXT, contextJson);
 
@@ -1864,7 +2169,8 @@ public final class NavigationReviewAgent extends Agent {
                 var localAdvice = bundle != null && bundle.hypothesis() != null
                         ? authoritativeRelink(settings.cfg(), record, bundle)
                         : localRelinkAdvice(settings.cfg(), record.visualScores, record.physics, candidateRoots(record, bundle));
-                if (localAdvice == null || !record.verifiedVisualCandidates.contains(localAdvice.candidate())) {
+                if (localAdvice == null || !record.verifiedVisualCandidates.contains(localAdvice.candidate())
+                        && !radarReview(record,bundle,localAdvice.candidate())) {
                     record.evidence.putObject("local_authority")
                             .put("decision", "ABSTAIN").put("reason", "local_relink_evidence_below_threshold");
                     return answer(input, a.targetId(), null, "local_relink_evidence_below_threshold", record);
@@ -1910,7 +2216,7 @@ public final class NavigationReviewAgent extends Agent {
                     .mapToDouble(Map.Entry::getValue).max().orElse(0);
 
             if (a.expectedVersion() == null || prior == null || physics == null || !physics.feasible() || visual == null
-                    || !record.verifiedVisualCandidates.contains(id)) {
+                    || !record.verifiedVisualCandidates.contains(id) && !radarReview(record,input.evidenceBundle(),id)) {
 
                 return answer(input, target, null, "unverified_relink_blocked", record);
 
@@ -1951,6 +2257,9 @@ public final class NavigationReviewAgent extends Agent {
                         .put("relinkPhysicsGapUs", authority ? jointDecision.gapUs() : physics.dtUs());
                 if (authority) {
                     payload.put("relinkJointMargin", true).put("relinkStableUnique", jointDecision.stableUnique());
+                    if (id.equals(record.evidence.at("/visual/supported_pair").asText()))
+                        payload.set("relinkModelPair", record.evidence.at("/visual/model_comparison").deepCopy());
+                    if (jointDecision.radar()) payload.put("relinkRadarVerified",true);
                     var consensus = record.multiFrameMatches.get(id);
                     if (consensus != null) payload.put("relinkUsablePairs", consensus.usablePairs())
                             .put("relinkSpread", consensus.spread());
@@ -2053,6 +2362,19 @@ public final class NavigationReviewAgent extends Agent {
         if (command != null && command.targetInvariant() != null)
             review.set("targetInvariant", JSON.valueToTree(command.targetInvariant()));
         record.writeTo(review);
+        var visual = record.evidence.path("visual");
+        if (visual.has("identity_check")) {
+            int calls = 0;
+            boolean used = false;
+            for (var row : visual.path("model_comparisons")) {
+                if (row.has("elapsed_us")) calls++;
+                if (row.at("/result/confidence").isNumber()) used = true;
+            }
+            if (visual.path("history_comparison").has("elapsed_us")) calls++;
+            review.put("vlm_invoked", calls > 0).put("vlm_used", used)
+                    .put("vlm_requests", calls).put("vlm_reason", visual.path("identity_check").asText());
+            if (calls > 0) review.put("vlm_model", Phase2ReviewService.VLM);
+        }
 
         return new Answer(input.attemptId(), a.scenarioId(), a.runId(), command, review);
 

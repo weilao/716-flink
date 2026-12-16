@@ -121,8 +121,16 @@ public final class KeyframeCropTool {
 
     public record Pair(String id, EvidenceBundle.CropRef query, EvidenceBundle.CropRef candidate) {}
     public record Match(String candidate, int usablePairs, Double median, Double spread, String verdict) {}
-    public record PreparedVisual(List<Match> matches, List<String> pairEvidence, Pair representative, String status) {
-        public PreparedVisual { matches = List.copyOf(matches); pairEvidence = List.copyOf(pairEvidence); }
+    public record PreparedVisual(List<Match> matches, List<String> pairEvidence, Pair representative,
+                                 String status, Map<String,Pair> byCandidate) {
+        public PreparedVisual {
+            matches = List.copyOf(matches);
+            pairEvidence = List.copyOf(pairEvidence);
+            byCandidate = Map.copyOf(byCandidate);
+        }
+        public PreparedVisual(List<Match> matches, List<String> evidence, Pair pair, String status) {
+            this(matches, evidence, pair, status, Map.of());
+        }
     }
 
     public PreparedVisual prepare(String url, EvidenceBundle bundle, long deadlineNs) throws Exception {
@@ -132,21 +140,51 @@ public final class KeyframeCropTool {
     }
 
     PreparedVisual prepare(String url, EvidenceBundle bundle, Collection<String> compatible, long deadlineNs) throws Exception {
+        return prepare(url, bundle, compatible, deadlineNs, null);
+    }
+
+    PreparedVisual prepare(String url, EvidenceBundle bundle, Collection<String> compatible, long deadlineNs,
+                           Long afterMissUs) throws Exception {
         var refs = new TreeMap<String, List<EvidenceBundle.CropRef>>();
         bundle.crops().forEach(crop -> refs.computeIfAbsent(crop.targetId(), ignored -> new ArrayList<>()).add(crop));
         var query = refs.getOrDefault(bundle.targetId(), List.of());
         boolean partialAlignment = compatible.size() == 1 && bundle.hypothesis() != null
                 && !bundle.hypothesis().competing();
         var pairs = new LinkedHashMap<String, Pair>();
+        // Reserve one fresh query per owner before filling the service's 24-pair budget.
+        if (afterMissUs != null) {
+            var fresh = query.stream().filter(q -> q.eventTimeUs() > afterMissUs)
+                    .max(Comparator.comparingLong(EvidenceBundle.CropRef::eventTimeUs)).orElse(null);
+            if (fresh != null) for (var owner : compatible) {
+                var history = refs.getOrDefault(owner, List.of());
+                if (!history.isEmpty() && pairs.size() < 24) {
+                    String id = "fresh/" + pairs.size();
+                    pairs.put(id, new Pair(id, fresh, history.get(0)));
+                }
+            }
+        }
         for (int i = 0; i < 6 && pairs.size() < 24; i++) {
             for (String candidate : compatible) {
                 var candidates = refs.getOrDefault(candidate, List.of());
                 int qi = i < 4 ? i : i - 4;
                 int ci = i < 4 ? i : 1 - qi;
                 if (ci >= candidates.size() || qi >= query.size() || pairs.size() == 24) continue;
+                if (pairs.values().stream().anyMatch(p -> p.query().equals(query.get(qi))
+                        && p.candidate().equals(candidates.get(ci)))) continue;
                 String id = "pair/" + pairs.size();
                 pairs.put(id, new Pair(id, query.get(qi), candidates.get(ci)));
             }
+        }
+        if (afterMissUs != null) {
+            for (var q : query.stream().filter(c -> c.eventTimeUs() > afterMissUs).limit(3).toList())
+                for (int i = 0; i < 3; i++) for (var owner : compatible) {
+                    var history = refs.getOrDefault(owner, List.of());
+                    if (i >= history.size() || pairs.size() >= 24) continue;
+                    var c = history.get(i);
+                    if (pairs.values().stream().anyMatch(p -> p.query().equals(q) && p.candidate().equals(c))) continue;
+                    String id = "fresh/" + pairs.size();
+                    pairs.put(id, new Pair(id, q, c));
+                }
         }
         if (pairs.isEmpty()) return new PreparedVisual(List.of(), List.of(), null, "no_causal_frame_pair");
         var payload = pairs.values().stream().map(pair -> Map.of("pair_id", pair.id(),
@@ -190,7 +228,6 @@ public final class KeyframeCropTool {
             }
         }
         var scores = new TreeMap<String, List<Double>>();
-        var representative = new LinkedHashMap<String, Pair>();
         var quality = new ArrayList<String>();
         var usable = new ArrayList<Pair>();
         for (var pair : pairs.values()) {
@@ -262,7 +299,6 @@ public final class KeyframeCropTool {
             var score = observations.get(pair.id()).path("local_similarity");
             if (observations.get(pair.id()).path("edge_aligned").asBoolean()) usedAlignment.add(target);
             scores.computeIfAbsent(target, ignored -> new ArrayList<>()).add(score.asDouble());
-            representative.putIfAbsent(target, pair);
         }
         var matches = new ArrayList<Match>();
         for (var entry : scores.entrySet()) {
@@ -275,7 +311,19 @@ public final class KeyframeCropTool {
         }
         var stable = matches.stream().sorted(Comparator.comparingDouble((Match m) -> m.median()).reversed()
                 .thenComparing(Match::candidate)).toList();
-        if (stable.isEmpty()) return new PreparedVisual(matches, quality, pairs.values().iterator().next(), "quality_insufficient");
+        var eligible = afterMissUs == null ? usable : usable.stream()
+                .filter(p -> p.query().eventTimeUs() > afterMissUs
+                        && p.candidate().eventTimeUs() < p.query().eventTimeUs()).toList();
+        var byCandidate = new TreeMap<String,Pair>();
+        for (var owner : compatible) {
+            Pair best = reviewPair(owner, eligible, observations);
+            if (best != null) byCandidate.put(owner, best);
+        }
+        if (stable.isEmpty()) {
+            String owner = pairs.values().iterator().next().candidate().targetId();
+            return new PreparedVisual(matches, quality, reviewPair(owner, eligible, observations),
+                    "quality_insufficient", byCandidate);
+        }
         boolean hasCompetition = bundle.hypothesis().competing() || compatible.size() > 1;
         var top = stable.get(0);
         boolean differentiated = !hasCompetition || stable.size() == compatible.size()
@@ -284,9 +332,39 @@ public final class KeyframeCropTool {
         boolean unresolved = !("support".equals(top.verdict()) && differentiated)
                 && !(matches.size() == compatible.size()
                 && matches.stream().allMatch(m -> "contradict".equals(m.verdict())));
-        // Fixed selection by event time, with candidate rank based on aggregate rather than a lucky frame.
-        return new PreparedVisual(matches, quality, unresolved ? representative.get(top.candidate()) : null,
-                unresolved ? "local_unresolved" : "local_informative");
+        // Only the representative of the selected candidate may change, never its local consensus.
+        return new PreparedVisual(matches, quality, unresolved || afterMissUs != null
+                ? reviewPair(top.candidate(), eligible, observations) : null,
+                unresolved ? "local_unresolved" : "local_informative", byCandidate);
+    }
+
+    // Choose an already evaluated pair. Recombining two independently ranked images would bypass
+    // the service's checks on relative scale, aspect and angle. Neither score uses local similarity.
+    static Pair reviewPair(String owner, List<Pair> pairs, Map<String, JsonNode> rows) {
+        Pair best = null;
+        double bestScore = -1;
+        for (Pair pair : pairs) {
+            if (!owner.equals(pair.candidate().targetId())
+                    || pair.candidate().eventTimeUs() >= pair.query().eventTimeUs()) continue;
+            var row = rows.get(pair.id());
+            if (row == null || !row.path("usable").asBoolean() || !unitValue(row.path("local_similarity"))) continue;
+            double current = reviewQuality(pair.query(), row.path("query_quality"));
+            double history = reviewQuality(pair.candidate(), row.path("candidate_quality"));
+            double score = Math.min(current, history);
+            if (score > bestScore) {
+                bestScore = score;
+                best = pair;
+            }
+        }
+        return best;
+    }
+
+    private static double reviewQuality(EvidenceBundle.CropRef crop, JsonNode quality) {
+        if (!validQuality(quality) || !unitValue(quality.path("feature_quality"))) return -1;
+        double confidence = crop.box().confidence();
+        if (!(confidence >= .30 && confidence <= 1)) return -1;
+        // feature_quality includes measured sharpness, area, clipping, exposure and contrast.
+        return quality.path("feature_quality").asDouble() * confidence;
     }
 
     private static double pairQuality(JsonNode row) {
@@ -317,9 +395,14 @@ public final class KeyframeCropTool {
     }
 
     JsonNode compareOnDemand(String url, Pair pair, long deadlineNs) throws Exception {
+        return compareOnDemand(url, pair, deadlineNs, Map.of());
+    }
+
+    JsonNode compareOnDemand(String url, Pair pair, long deadlineNs, Map<String,Object> liveReview) throws Exception {
         long remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
-        var payload = Map.of("query", cropSpec(pair.query()), "candidate", cropSpec(pair.candidate()),
-                "model_version", Phase2ReviewService.VLM, "budget_ms", Math.max(1, remaining));
+        var payload = new LinkedHashMap<String,Object>(Map.of("query", cropSpec(pair.query()), "candidate", cropSpec(pair.candidate()),
+                "model_version", Phase2ReviewService.VLM, "budget_ms", Math.max(1, remaining)));
+        if (!liveReview.isEmpty()) payload.put("live_review", liveReview);
         var result = JSON.readTree(post(endpoint(url, "/evidence/vlm"), JSON.writeValueAsString(payload),
                 null, deadlineNs));
         if (result instanceof com.fasterxml.jackson.databind.node.ObjectNode envelope)

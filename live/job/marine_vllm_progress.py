@@ -13,8 +13,9 @@ from queue import Empty, SimpleQueue
 import re
 import secrets
 import shutil
+import stat
 import struct
-from threading import Condition, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 import time
 import zlib
 
@@ -25,6 +26,7 @@ ALIGNMENT = 4096
 ARENA_NAME = re.compile(r"packs/arena-(\d{4,})-(\d{4,})\.kv")
 WAL_NAME = re.compile(r"wal-(\d{4,})-(\d{4,})\.log")
 M7_LAYOUT = "m7-layout.json"
+HEAD_INDEX = "active-heads.json"
 DIRECT_UNSUPPORTED = (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS)
 
 
@@ -231,6 +233,44 @@ def _pwrite_all(fd, data, offset):
         offset += written
 
 
+def _zero_wal(path, capacity):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        zeros = bytes(1 << 20)
+        for offset in range(0, capacity, len(zeros)):
+            _pwrite_all(fd, zeros[:min(len(zeros), capacity - offset)], offset)
+        os.fsync(fd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        os.close(fd)
+
+
+def prepare_token_wal(config, directory):
+    capacity = min(_aligned(progress_limit(config, "qwenProgressWalBytes", 16 << 20)),
+                   _aligned(progress_limit(config, "qwenProgressInitialTokenWalBytes", 2 << 20)))
+    path = directory / f".token-wal-{os.getpid()}-{secrets.token_hex(8)}.reserve"
+    _zero_wal(path, capacity)
+    return path
+
+
+def _adopt_wal(reserve, path, capacity):
+    if reserve is None:
+        return False
+    try:
+        info = reserve.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size != capacity:
+            return False
+        os.link(reserve, path, follow_symlinks=False)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
+            raise
+        return False
+    reserve.unlink()
+    return True
+
+
 def _wal_frame(epoch,cut,committed,entries):
     payload = json.dumps(dict(writerEpoch=epoch,cut=cut,committedNs=committed,entries=entries),
                          separators=(",", ":")).encode()
@@ -246,13 +286,21 @@ class ArenaProgressStore(ProgressDirectory):
     """One WAL frame publishes every member of a cut after its arena data is durable."""
 
     def __init__(self, root, *, arena_bytes=1<<30, wal_bytes=64<<20, append_arena=False, slice_bytes=0,
-                 owned=False, sync_wal=False, direct_wal=False, initial_wal_bytes=None):
+                 owned=False, sync_wal=False, direct_wal=False, initial_wal_bytes=None, prepared_wal=None,
+                 snapshot_interval=0):
         super().__init__(root)
         self.arena_bytes, self.wal_bytes = _aligned(arena_bytes), _aligned(wal_bytes)
         self.arena_fd = self.wal_fd = self.owner_fd = None
         self.arena_index = self.wal_index = 0
+        self.wal_offset = self.wal_capacity = 0
         self.next_cut = 0
         self.heads = {}
+        self.retired = set()
+        self.snapshot_interval = snapshot_interval
+        self.cursor = None
+        self.snapshot_due = False
+        self.snapshot_cuts = 0
+        self.arena_syncing = Event()
         self.failed = False
         self.append_arena = append_arena
         self.slice_bytes = slice_bytes
@@ -269,11 +317,15 @@ class ArenaProgressStore(ProgressDirectory):
                 self._claim_epoch()
                 if not sync_wal:
                     (self.root / "packs").mkdir(exist_ok=True)
+                replay_started = time.monotonic_ns()
                 self._replay()
+                self.replay_ns = time.monotonic_ns() - replay_started
                 if not self.append_arena and not owned:
                     self._roll_arena(0)
                 started = time.monotonic_ns()
-                self._roll_wal(0, initial_bytes=initial_wal_bytes)
+                self.initial_wal_reused = False
+                if not snapshot_interval or self.sync_wal:
+                    self.initial_wal_reused = self._roll_wal(0, initial_bytes=initial_wal_bytes, prepared=prepared_wal)
                 self.initial_wal_ns = time.monotonic_ns() - started
         except BaseException:
             self.close()
@@ -288,12 +340,22 @@ class ArenaProgressStore(ProgressDirectory):
         try:
             if capacity:
                 os.posix_fallocate(fd,0,capacity)
-                os.fdatasync(fd)
+                if relative.startswith("packs/"):
+                    self._sync_arena(fd)
+                else:
+                    os.fdatasync(fd)
             sync_directory(path.parent)
         except BaseException:
             os.close(fd)
             raise
         return fd
+
+    def _sync_arena(self, fd):
+        self.arena_syncing.set()
+        try:
+            os.fdatasync(fd)
+        finally:
+            self.arena_syncing.clear()
 
     def _roll_arena(self, minimum):
         name = f"packs/arena-{self.epoch:04d}-{self.arena_index:04d}.kv"
@@ -305,25 +367,18 @@ class ArenaProgressStore(ProgressDirectory):
         self.arena_capacity, self.arena_offset = capacity,0
         self.arena_index += 1
 
-    def _roll_wal(self, minimum, *, initial_bytes=None):
+    def _roll_wal(self, minimum, *, initial_bytes=None, prepared=None):
         name = f"wal-{self.epoch:04d}-{self.wal_index:04d}.log"
         target = self.wal_bytes if initial_bytes is None else min(self.wal_bytes, _aligned(initial_bytes))
         capacity = max(target, _aligned(minimum))
+        reused = False
         if self.sync_wal:
             path = self.root/name
-            fd = os.open(path,os.O_CREAT | os.O_EXCL | os.O_RDWR,0o600)
-            try:
-                zeros = bytes(1<<20)
-                for offset in range(0,capacity,len(zeros)):
-                    _pwrite_all(fd,zeros[:min(len(zeros),capacity-offset)],offset)
-                os.fsync(fd)
-                sync_directory(path.parent)
-                synchronous, direct = self._open_wal(path)
-            except BaseException:
-                os.close(fd)
-                raise
-            os.close(fd)
-            fd = synchronous
+            reused = _adopt_wal(prepared, path, capacity)
+            if not reused:
+                _zero_wal(path, capacity)
+            sync_directory(path.parent)
+            fd, direct = self._open_wal(path)
         else:
             fd = self._allocate(name,capacity)
             direct = False
@@ -333,6 +388,7 @@ class ArenaProgressStore(ProgressDirectory):
         self.wal_name, self.wal_direct = name, direct
         self.wal_capacity, self.wal_offset = capacity,0
         self.wal_index += 1
+        return reused
 
     def _open_wal(self, path):
         flags = os.O_RDWR | os.O_DSYNC | os.O_NOFOLLOW
@@ -382,6 +438,52 @@ class ArenaProgressStore(ProgressDirectory):
                     setattr(self,name,None)
                     os.close(fd)
 
+    def retire(self, requests):
+        for key in requests:
+            self.retired.add(key)
+            self.heads.pop(key, None)
+
+    def snapshot_heads(self):
+        if not self.snapshot_interval or self.cursor is None or self.failed:
+            return
+        snapshot = dict(version=1, root=str(self.root), cursor=self.cursor, heads=self.heads,
+                        retired=sorted(self.retired))
+        payload = json.dumps(snapshot, separators=(",", ":"))
+        try:
+            publish(self.root / HEAD_INDEX, dict(data=payload, sha256=hashlib.sha256(payload.encode()).hexdigest()))
+        except OSError:
+            return  # The retained WAL remains authoritative when the cache cannot be replaced.
+        self.snapshot_due = False
+        self.snapshot_cuts = 0
+
+    def _load_head_snapshot(self, logs):
+        if not self.snapshot_interval:
+            return None
+        try:
+            wrapper = json.loads((self.root / HEAD_INDEX).read_bytes())
+            payload = wrapper["data"]
+            if hashlib.sha256(payload.encode()).hexdigest() != wrapper["sha256"]:
+                return None
+            snapshot = json.loads(payload)
+            name, offset, cut = snapshot["cursor"]
+            wal = next((item[2] for item in logs if item[2].name == name), None)
+            if (snapshot["version"] != 1 or snapshot["root"] != str(self.root) or wal is None
+                    or type(offset) is not int or not 0 <= offset <= _aligned(wal.stat().st_size) or offset % ALIGNMENT
+                    or type(cut) is not int or cut < 0):
+                return None
+            heads = snapshot["heads"]
+            retired = set(snapshot["retired"])
+            if not isinstance(heads, dict) or retired.intersection(heads):
+                return None
+            for key in (*heads, *retired):
+                self.directory(key)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        self.heads.update(heads)
+        self.retired = retired
+        self.cursor = name, offset, cut
+        return self.cursor
+
     def read(self, request, identity):
         self.directory(request)
         record = self.heads.get(request)
@@ -395,6 +497,9 @@ class ArenaProgressStore(ProgressDirectory):
         store = cls.__new__(cls)
         ProgressDirectory.__init__(store,root)
         store.heads = {}
+        store.retired = set()
+        store.snapshot_interval = 0
+        store.cursor = None
         with nullcontext() if live else store.locked():
             store._replay()
             layout = store.root / M7_LAYOUT
@@ -463,14 +568,22 @@ class ArenaProgressStore(ProgressDirectory):
                 self.heads[folder.name] = _validate_head(json.loads((folder/"latest.json").read_bytes()))
         logs = sorted((int(match[1]),int(match[2]),p) for p in self.root.glob("wal-*.log")
                       if (match:=WAL_NAME.fullmatch(p.name)))
+        saved = self._load_head_snapshot(logs)
+        self.replay_snapshot = saved is not None
+        self.replayed_cuts = 0
         prior_epoch = None
         for epoch, _, path in logs:
+            if saved and path.name != saved[0]:
+                continue
             if epoch != prior_epoch:
                 cut = 0
                 prior_epoch = epoch
             with path.open("rb") as wal:
                 capacity = os.fstat(wal.fileno()).st_size
                 offset = 0
+                if saved:
+                    _, offset, cut = saved
+                    saved = None
                 while offset + WAL_HEADER.size <= capacity:
                     wal.seek(offset)
                     header = wal.read(WAL_HEADER.size)
@@ -485,9 +598,15 @@ class ArenaProgressStore(ProgressDirectory):
                     frame = json.loads(payload)
                     if frame["writerEpoch"] != epoch or frame["cut"] != cut:
                         raise ValueError("Invalid Qwen progress WAL cut order")
-                    self.heads.update(self._records(epoch,frame["committedNs"],frame["entries"]))
+                    entries = [entry for entry in frame["entries"] if entry["requestId"] not in self.retired]
+                    if entries:
+                        self.heads.update(self._records(epoch,frame["committedNs"],entries))
                     offset = _aligned(offset+WAL_HEADER.size+length)
                     cut += 1
+                    self.replayed_cuts += 1
+                self.cursor = path.name, offset, cut
+        if self.snapshot_interval and self.replayed_cuts:
+            self.snapshot_due = True
 
     def _write_members(self, objects, directory, cursor, yield_to_tokens=None, finished=None):
         if yield_to_tokens is not None:
@@ -603,7 +722,7 @@ class ArenaProgressStore(ProgressDirectory):
                 end = self._write_members(objects,directory,end)
             groups.append(prepared)
         if byte_count and yield_to_tokens is None:
-            os.fdatasync(self.arena_fd)
+            self._sync_arena(self.arena_fd)
             written,syncs = byte_count,1
         data_end = time.monotonic_ns()
         real_groups = [group for group in groups if group]
@@ -620,6 +739,8 @@ class ArenaProgressStore(ProgressDirectory):
     def commit_tokens(self, advances, timing):
         rows = []
         for request,identity,selected in advances:
+            if request in self.retired:
+                continue
             previous = self.read(request,identity)
             if previous and len(previous["selected"]) >= len(selected):
                 if previous["selected"][:len(selected)] != selected:
@@ -658,7 +779,8 @@ class ArenaProgressStore(ProgressDirectory):
             lock_acquired = time.monotonic_ns()
             if self.owner_fd is None:
                 self._check_epoch()
-            if self.wal_offset+len(frames) > self.wal_capacity:
+            if self.wal_fd is None or self.wal_offset+len(frames) > self.wal_capacity:
+                self.snapshot_due |= self.wal_fd is not None
                 self._roll_wal(len(frames))
             self._write_wal(frames)
             if not self.sync_wal:
@@ -666,6 +788,9 @@ class ArenaProgressStore(ProgressDirectory):
             self.heads.update(overlay)
         self.wal_offset = _aligned(self.wal_offset+len(frames))
         self.next_cut += len(groups)
+        self.cursor = self.wal_name, self.wal_offset, self.next_cut
+        self.snapshot_cuts += len(groups)
+        self.snapshot_due |= self.snapshot_cuts >= self.snapshot_interval > 0
         timing.update(lockWaitNs=lock_acquired-lock_started,publishMetaNs=time.monotonic_ns()-lock_acquired,
                       walSyncs=1,walBytes=len(frames))
         if self.direct_wal:
@@ -688,7 +813,7 @@ def _merge_progress(baseline, tokens, identity):
                 committedNs=max(baseline["committedNs"],tokens["committedNs"]))
 
 
-def _open_token_store(arena, config):
+def _open_token_store(arena, config, prepared_wal=None, *, snapshot_interval=0):
     base = config.get("qwenTokenWalDirectory")
     if base is None:
         directory = arena.root / "token-wal"
@@ -710,6 +835,8 @@ def _open_token_store(arena, config):
     initial = progress_limit(config,"qwenProgressInitialTokenWalBytes",2<<20) if m8 else None
     return ArenaProgressStore(directory,append_arena=True,owned=True,sync_wal=True,
                               direct_wal=m8,initial_wal_bytes=initial,
+                              prepared_wal=prepared_wal if m8 else None,
+                              snapshot_interval=snapshot_interval,
                               wal_bytes=progress_limit(config,"qwenProgressWalBytes",16<<20))
 
 
@@ -770,6 +897,8 @@ class ArenaWriter:
         self.group_bytes = group_bytes
         self.work = deque()
         self.token_mailbox = {}
+        self.token_flushing = False
+        self.retire_pending = set()
         self.wake = Condition()
         self.completed = SimpleQueue()
         self.pending = Counter()
@@ -823,6 +952,10 @@ class ArenaWriter:
     def submit_tokens(self, seq, count):
         self.submit_tokens_batch([(seq.request_id,seq.progress_identity,seq.selected[:count])])
 
+    def tokens_idle(self):
+        with self.wake:
+            return not self.token_mailbox and not self.token_flushing
+
     def submit_tokens_batch(self, items):
         if not items:
             return
@@ -848,17 +981,21 @@ class ArenaWriter:
             if not self.token_mailbox:
                 return
             pending, self.token_mailbox = self.token_mailbox,{}
-        timing = {}
-        started = time.monotonic_ns()
-        records = self.store.commit_tokens(((key,identity,selected) for key,(identity,selected,_) in pending.items()),timing)
-        finished = time.monotonic_ns()
-        if records:
-            self.completed.put((None,[],dict(channel="tokens",members=len(records),tokenOnlyMembers=len(records),
-                                             durableTokenCounts={key:len(r["selected"]) for key,r in records.items()},
-                                             tokenWaitNs=[finished-pending[key][2] for key in records],
-                                             tokenFlushNs=finished-started,**timing)))
-        with self.wake:
-            self.wake.notify_all()
+            self.token_flushing = True
+        try:
+            timing = {}
+            started = time.monotonic_ns()
+            records = self.store.commit_tokens(((key,identity,selected) for key,(identity,selected,_) in pending.items()),timing)
+            finished = time.monotonic_ns()
+            if records:
+                self.completed.put((None,[],dict(channel="tokens",members=len(records),tokenOnlyMembers=len(records),
+                                                 durableTokenCounts={key:len(r["selected"]) for key,r in records.items()},
+                                                 tokenWaitNs=[finished-pending[key][2] for key in records],
+                                                 tokenFlushNs=finished-started,**timing)))
+        finally:
+            with self.wake:
+                self.token_flushing = False
+                self.wake.notify_all()
 
     def _retire(self, key):
         self.pending[key] -= 1
@@ -869,6 +1006,9 @@ class ArenaWriter:
     def mark_finished(self, key):
         with self.wake:
             self.token_mailbox.pop(key,None)
+            if self.store.snapshot_interval and key not in self.store.retired:
+                self.retire_pending.add(key)
+                self.wake.notify_all()
             if key in self.pending:
                 self.finished.add(key)
                 if self.work and self.work[-1].copy is None and key in self.work[-1].members:
@@ -881,8 +1021,16 @@ class ArenaWriter:
 
     def _take(self):
         with self.wake:
-            self.wake.wait_for(lambda:self.token_mailbox or (self.work and (self.work[0].copy is None or self.work[0].copy.done()))
-                               or (self.closing and not self.work))
+            def ready():
+                return self.token_mailbox or (self.work and (self.work[0].copy is None or self.work[0].copy.done())) or (
+                    self.closing and not self.work)
+            while True:
+                self.wake.wait_for(lambda: ready() or self.retire_pending)
+                if self.retire_pending:
+                    self.store.retire(self.retire_pending)
+                    self.retire_pending.clear()
+                if ready():
+                    break
             if self.token_mailbox:
                 return None
             tasks, size = [],0
@@ -908,7 +1056,7 @@ class ArenaWriter:
                 exported = dict(zip(task.kv_keys,objects))
                 rows, report = [],[]
                 with self.wake:
-                    pruned = self.finished.intersection(task.members)
+                    pruned = (self.finished | self.store.retired).intersection(task.members)
                 released = 0
                 for key,member in task.members.items():
                     obj = exported.get(key)
@@ -977,17 +1125,20 @@ class ArenaWriter:
                 tasks = self._take()
                 if tasks is None:
                     self._flush_tokens()
-                    continue
-                if not tasks:
+                elif not tasks:
+                    self.store.snapshot_heads()
                     return
-                self._write(tasks)
-                with self.wake:
-                    for task in tasks:
-                        self.cuts -= bool(task.copy)
-                        self.bytes -= task.size
-                        for key in task.members:
-                            self._retire(key)
-                    self.wake.notify_all()
+                else:
+                    self._write(tasks)
+                    with self.wake:
+                        for task in tasks:
+                            self.cuts -= bool(task.copy)
+                            self.bytes -= task.size
+                            for key in task.members:
+                                self._retire(key)
+                        self.wake.notify_all()
+                if self.store.snapshot_due:
+                    self.store.snapshot_heads()
         except BaseException as error:
             with self.wake:
                 self.error = error
@@ -1005,7 +1156,7 @@ class ArenaWriter:
 
 
 class IndependentProgress:
-    def __init__(self, decoder):
+    def __init__(self, decoder, prepared_token_wal=None):
         self.decoder = decoder
         cfg = decoder.config
         self.arena = progress_storage(cfg) == "arena"
@@ -1016,7 +1167,18 @@ class IndependentProgress:
         self.m5 = self.arena and arena_mode in ("m5","m6","m7","m8")
         self.step_tokens = progress_limit(cfg,"qwenProgressStepTokens",4)
         self.token_store = None
+        snapshot_interval = 0
         if self.m8:
+            snapshot_interval = cfg.get("qwenProgressWalSnapshotInterval", 256)
+            if type(snapshot_interval) is not int or snapshot_interval < 0:
+                raise ValueError("qwenProgressWalSnapshotInterval must be a nonnegative integer")
+            lag = cfg.get("qwenProgressMaxTokenLag", 4)
+            self.auto_token_lag = lag == "auto"
+            self.max_token_lag = (progress_limit(cfg, "qwenProgressMaxAutoTokenLag", 24) if self.auto_token_lag
+                                  else progress_limit(cfg, "qwenProgressMaxTokenLag", 4))
+            if self.auto_token_lag and self.max_token_lag < 4:
+                raise ValueError("qwenProgressMaxAutoTokenLag must be at least 4")
+            self.token_step_ns = self.token_flush_ns = 0
             self.page = decoder.page_size
             self.recompute = cfg.get("qwenProgressRecomputeTokens","auto")
             if self.recompute != "auto" and (type(self.recompute) is not int or self.recompute < 0 or self.recompute % self.page):
@@ -1024,7 +1186,6 @@ class IndependentProgress:
             self.sata_floor = progress_limit(cfg,"qwenProgressSataFloorTokens",4096)
             self.nvme_floor = progress_limit(cfg,"qwenProgressNvmeFloorTokens",1024)
             self.kv_step = progress_limit(cfg,"qwenProgressKvStepTokens",256)
-            self.decode_steps = 0
             self.terminal_tokens = []
         if self.m7:
             self.kv_policy = cfg.get("qwenProgressKvPolicy","prefill")
@@ -1049,7 +1210,8 @@ class IndependentProgress:
                                             arena_bytes=progress_limit(cfg,"qwenProgressArenaBytes",(512 if self.m7 else 1024)<<20),
                                             wal_bytes=progress_limit(cfg,"qwenProgressWalBytes",(16 if self.m6 else 64)<<20),
                                             append_arena=self.m5 and not self.m7,
-                                            slice_bytes=512<<10 if self.m6 and not self.m7 else 0,owned=self.m7)
+                                            slice_bytes=512<<10 if self.m6 and not self.m7 else 0,owned=self.m7,
+                                            snapshot_interval=snapshot_interval)
             self.copies, self.commits = deque(),deque()
             self.pending_bytes = 0
             self.commit_tail = None
@@ -1062,8 +1224,19 @@ class IndependentProgress:
         self.stage = self.store.root / f"staging-{self.store.epoch}"
         try:
             if self.m7:
-                self.token_store = _open_token_store(self.store,cfg)
+                self.token_store = _open_token_store(self.store,cfg,prepared_token_wal,
+                                                     snapshot_interval=snapshot_interval)
             self.stage.mkdir(mode=0o700)
+            if self.m8:
+                self.arena_sync_token_lag = cfg.get("qwenProgressArenaSyncMaxTokenLag", 0)
+                if type(self.arena_sync_token_lag) is not int or self.arena_sync_token_lag < 0:
+                    raise ValueError("qwenProgressArenaSyncMaxTokenLag must be a nonnegative integer")
+                if self.store.root.stat().st_dev != self.token_store.root.stat().st_dev:
+                    self.arena_sync_token_lag = 0
+                decoder._event("progress_replay",arenaCuts=self.store.replayed_cuts,tokensCuts=self.token_store.replayed_cuts,
+                               arenaNs=self.store.replay_ns,tokensNs=self.token_store.replay_ns,
+                               arenaSnapshot=self.store.replay_snapshot,tokenSnapshot=self.token_store.replay_snapshot,
+                               arenaInitialWalNs=self.store.initial_wal_ns,tokenInitialWalNs=self.token_store.initial_wal_ns)
         except BaseException:
             try:
                 if self.token_store is not None:
@@ -1172,6 +1345,8 @@ class IndependentProgress:
     def mark_finished(self,key):
         if self.m5:
             self.writer.mark_finished(key)
+            if self.m8 and self.token_store.snapshot_interval:
+                self.token_writer.mark_finished(key)
             self.decoder._event("progress_terminal_committed",key=key)
 
     def _durable_tokens(self, seq):
@@ -1196,22 +1371,29 @@ class IndependentProgress:
     def before_step(self):
         if not self.m6:
             return
+        limit = self.max_token_lag if self.m8 else 4
+        if self.m8 and self.auto_token_lag:
+            flush, step = self.token_flush_ns, self.token_step_ns
+            limit = min(limit, (flush + step - 1) // step + 4) if step and flush else 4
+        if self.m8 and self.arena_sync_token_lag and self.store.arena_syncing.is_set():
+            limit = max(limit, self.arena_sync_token_lag)
         blocked, batch = {}, []
         for seq in self.decoder.active.values():
             durable = self._durable_tokens(seq)
-            if len(seq.selected)-durable >= 4:
+            if len(seq.selected)-durable >= limit:
                 if getattr(seq,"progress_tokens_frozen",0) < len(seq.selected):
                     if self.m8:
                         self._queue_m8_tokens(seq,batch)
                     else:
                         self._submit_tokens(seq,force=True)
-                blocked[seq.request_id] = len(seq.selected)-3
+                blocked[seq.request_id] = len(seq.selected) - limit + 1
         if blocked:
             if self.m8:
                 self.token_writer.submit_tokens_batch(batch)
             start = time.monotonic_ns()
             self.token_writer.wait_tokens(blocked,self.wait_seconds)
-            self.decoder._event("progress_token_backpressure",requests=len(blocked),waitNs=time.monotonic_ns()-start)
+            self.decoder._event("progress_token_backpressure",requests=len(blocked),limit=limit,
+                                waitNs=time.monotonic_ns()-start)
 
     def record_terminal(self, seq):
         if self.m6:
@@ -1244,6 +1426,9 @@ class IndependentProgress:
                             cut,completed,stats = writer.completed.get_nowait()
                         except Empty:
                             break
+                        if self.m8 and self.auto_token_lag and stats.get("channel") == "tokens":
+                            ns = stats["tokenFlushNs"]
+                            self.token_flush_ns = (7 * self.token_flush_ns + ns) // 8 if self.token_flush_ns else ns
                         self.decoder._event("progress_wal_committed",cut=cut,**stats)
                         for member,saved,timing in completed:
                             self._audit_commit(member,saved,timing)
@@ -1266,7 +1451,7 @@ class IndependentProgress:
         while self.batches and self.batches[0].done.done():
             self.batches.popleft().done.result()
 
-    def after_step(self):
+    def after_step(self, decode_ns=0):
         decoder = self.decoder
         self.poll()
         due = []
@@ -1274,11 +1459,9 @@ class IndependentProgress:
         flush = False
         if self.m8:
             batch, self.terminal_tokens = self.terminal_tokens, []
-            decoding = [s for s in decoder.active.values() if s.selected and s.hybrid_restore is None]
-            if decoding:
-                self.decode_steps += 1
-                flush = (self.decode_steps % self.token_step == 0 or
-                         any(len(s.selected)-self._durable_tokens(s) >= 3 for s in decoding))
+            if self.auto_token_lag and decode_ns:
+                self.token_step_ns = (7 * self.token_step_ns + decode_ns) // 8 if self.token_step_ns else decode_ns
+            flush = self.token_writer.tokens_idle()
         for key, seq in decoder.active.items():
             if self.m6:
                 self._sample_output(seq,"decode")
